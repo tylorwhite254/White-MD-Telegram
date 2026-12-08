@@ -35,6 +35,7 @@ const { handleAutoReply } = require('./plugins/extra-commands')
 const { followChannel, joinGroup, addPrivateContact, inviteCode } = require('./lib/connection-automation')
 const { installPlugin, listPlugins: listCustomPlugins, removePlugin } = require('./lib/plugin-installer')
 const { shouldReplaceDuplicate } = require('./lib/plugin-priority')
+const { messageDeduplicationKey } = require('./lib/message-key')
 const { containsViewOnce, recoverMedia } = require('./lib/media-recovery')
 const {
   isUserBanned,
@@ -1161,9 +1162,9 @@ async function handleMessage(message) {
     if (message.key.fromMe) return
     if (isAutoViewStatusEnabled()) {
       try {
-        await socket.readMessages([{ remoteJid: 'status@broadcast', id: message.key.id, participant: message.key.participant, fromMe: false }])
+        await socket.readMessages([message.key])
       } catch (error) {
-        logger.debug({ err: error }, 'Automatic status view failed')
+        logger.warn({ err: error, statusId: message.key.id, participant: message.key.participant }, 'Automatic status view failed')
       }
     }
     if (isAutoLikeStatusEnabled()) {
@@ -1731,10 +1732,10 @@ async function connectToWhatsApp() {
     if (socket !== currentSocket || (type !== 'notify' && type !== 'append')) return
     for (const message of messages) {
       try {
-        const messageId = message?.key?.id
-        if (messageId && handledMessageIds.has(messageId)) continue
-        if (messageId) {
-          handledMessageIds.add(messageId)
+        const deduplicationKey = messageDeduplicationKey(message?.key)
+        if (deduplicationKey && handledMessageIds.has(deduplicationKey)) continue
+        if (deduplicationKey) {
+          handledMessageIds.add(deduplicationKey)
           if (handledMessageIds.size > 2000) {
             const oldest = handledMessageIds.values().next().value
             handledMessageIds.delete(oldest)
