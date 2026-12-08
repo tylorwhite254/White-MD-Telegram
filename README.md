@@ -209,6 +209,9 @@ Anti-link settings are saved per group in `group_settings.json`. WhiteMD Beta ig
 - `.play song or video name` — search YouTube and send audio through the new YTMP3.GE API, with media validation and a direct audio fallback
 - `.aiimage your prompt` — AI image generation
 - `.flux your prompt` / `.fluximage your prompt` — FLUX 3 text-to-image through WaveSpeedAI; configure `WAVESPEED_API_KEY` in the hosting panel. This is a paid hosted API and no key is embedded in WhiteMD Beta.
+- `.anime-gen your prompt` — anime artwork through NeoXR; configure `NEOXR_API_KEY`.
+- `.text2img your prompt` — text-to-image through Firefly; configure `FIREFLY_API_KEY`.
+- Both image commands send prompts to their external providers; do not include sensitive information.
 - `.lyrics song title` — lyrics lookup
 - `.ssweb https://example.com` — website screenshot
 - `.tts text to speak` — text-to-speech audio

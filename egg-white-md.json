@@ -238,6 +238,26 @@
             "user_editable": true,
             "rules": "nullable|string|max:200",
             "field_type": "text"
+        },
+        {
+            "name": "NeoXR API Key",
+            "description": "Optional API key for the .anime-gen image command.",
+            "env_variable": "NEOXR_API_KEY",
+            "default_value": "",
+            "user_viewable": false,
+            "user_editable": true,
+            "rules": "nullable|string|max:255",
+            "field_type": "text"
+        },
+        {
+            "name": "Firefly API Key",
+            "description": "Optional API key for the .text2img image command.",
+            "env_variable": "FIREFLY_API_KEY",
+            "default_value": "",
+            "user_viewable": false,
+            "user_editable": true,
+            "rules": "nullable|string|max:255",
+            "field_type": "text"
         }
     ]
 }
