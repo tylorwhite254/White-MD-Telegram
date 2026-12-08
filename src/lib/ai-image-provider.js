@@ -2,8 +2,8 @@
 
 const { request } = require('./http')
 
-async function fetchImageUrl(url, label, extractUrl) {
-  const response = await request(url, {}, { retries: 1, timeoutMs: 60000, label })
+async function fetchImageUrl(url, label, extractUrl, options = {}) {
+  const response = await request(url, options, { retries: 1, timeoutMs: 60000, label })
   if (!response.ok) throw new Error(`${label} returned HTTP ${response.status}`)
 
   let data

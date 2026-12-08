@@ -2,8 +2,9 @@
 
 ## OktzO/oktz-rs
 
-The `.anime-gen` and `.text2img` command behavior was adapted from the MIT-licensed
-[`OktzO/oktz-rs`](https://github.com/OktzO/oktz-rs) project.
+The `.anime-gen`, `.text2img`, `.txt2img`, and `.bananagen2` command behavior
+was adapted from the MIT-licensed [`OktzO/oktz-rs`](https://github.com/OktzO/oktz-rs)
+project.
 
 Copyright (c) 2026 Oktz
 

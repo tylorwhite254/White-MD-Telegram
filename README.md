@@ -211,7 +211,9 @@ Anti-link settings are saved per group in `group_settings.json`. WhiteMD Beta ig
 - `.flux your prompt` / `.fluximage your prompt` — FLUX 3 text-to-image through WaveSpeedAI; configure `WAVESPEED_API_KEY` in the hosting panel. This is a paid hosted API and no key is embedded in WhiteMD Beta.
 - `.anime-gen your prompt` — anime artwork through NeoXR; configure `NEOXR_API_KEY`.
 - `.text2img your prompt` — text-to-image through Firefly; configure `FIREFLY_API_KEY`.
-- Both image commands send prompts to their external providers; do not include sensitive information.
+- `.txt2img prompt | style` — styled NeoXR image; styles include `anime`, `fantasy`, and `photorealistic`, using `NEOXR_API_KEY`.
+- `.bananagen2 your prompt` — YuuLabs Flux image generation; no key is configured by WhiteMD.
+- These image commands send prompts to external providers; do not include sensitive information.
 - `.lyrics song title` — lyrics lookup
 - `.ssweb https://example.com` — website screenshot
 - `.tts text to speak` — text-to-speech audio
