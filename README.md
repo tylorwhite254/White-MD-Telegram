@@ -144,17 +144,18 @@ After deployment, verify `https://YOUR-RENDER-DOMAIN/health` returns JSON with `
 ## Commands
 
 - `.menu` or `.help` — show the starter menu
+- `.menustyle list` — show the full tree-style command list with a category picker
 - `.ping` — check that the bot is responding
 - Any unavailable command — is ignored silently so duplicate or partially unwrapped WhatsApp events do not produce a misleading response
 - `.setprefix !` — change the command prefix; owner only
 - Prefix guide: send `.setprefix !` from the owner account. WhiteMD Beta replies with the new prefix and immediately switches to `!`. Use `!menu`, `!ping`, or `!help` to verify it. To restore the default dot prefix, send `!delprefix`, then use `.menu` again. Only one to three non-space characters are accepted. If the command is rejected, confirm that `OWNER_NUMBER` is set to the owner’s international digits without `+`, spaces, or dashes, or send the command from the linked bot account itself.
-- `.setmenuimage <URL>` — set one custom image or video for the menu; owner only
+- `.setmenuimage <URL>` — set one custom image or video for the menu (for example, `.setmenuimage https://example.com/menu.jpg`); owner only
 - `.setmenuimage add <URL>` — add an image/video to the rotating menu-media pool; owner only
 - `.setmenuimage list` / `.setmenuimage clear` — view or clear the saved rotating pool; owner only
 - `.setmenuimage off` — return to using the bot profile photo
 - `.autorecord on` / `.autorecord off` — show recording presence for incoming messages; owner only
 - `.autotype on` / `.autotype off` — show typing presence for incoming messages; owner only
-- `.autoviewstatus on` / `.autoviewstatus off` — automatically mark incoming statuses as viewed; owner only
+- `.autoviewstatus on` / `.autoviewstatus off` — automatically mark incoming statuses as viewed; owner only. WhatsApp read receipts must be enabled with `.readreceipts all`.
 - `.autolikestatus on` / `.autolikestatus off` — automatically react to incoming statuses; owner only
 - `.jid`, `.chatid`, `.id` — show the current group, channel, user, and participant IDs
 - `.echo hello` — example command plugin
@@ -171,6 +172,7 @@ After deployment, verify `https://YOUR-RENDER-DOMAIN/health` returns JSON with `
 - `.addfunc list` / `.addfunc remove <name>` — list or remove custom functions; custom functions reload from persistent storage after restart
 - `.automation` / `.automation retry` — owner-only channel-follow and group-join status/retry
 - `.games [search]`, `.game <id>`, `.gameprogress <id>` — legal game catalogue, resumable download link and live progress
+- `.blackjack` / `.bj` — live button-controlled Blackjack with a starting balance of 1,000 virtual coins; no real-money betting or cash-out
 - `.steamcmd <appid>` — owner-only SteamCMD install, only when the binary is installed and `ENABLE_STEAMCMD=true`
 - `.botabout` / `.botinfo` — show WhiteMD Beta bot information; `.about` remains an alias
 - `.setbotname New Bot Name` — change the WhatsApp profile name; `.setname` remains an alias; owner only
@@ -384,6 +386,7 @@ This is a starter, not a complete production bot. Add authorization checks befor
 | `.obfuscate [low\|medium\|high] <code>` | Obfuscates JavaScript. Works with text, a replied message or a replied `.js` file; returns `obfuscated.js`. |
 | `.moviedl <name> [quality]` | Searches YTS. Then `.moviedl get 1 1080p` sends the .torrent file and `.moviedl magnet 1 1080p` gives the magnet. |
 | `.archive <name>` | Lists free feature films on archive.org. `.archive get 1` sends the MP4 (or the direct link when it is too big). |
+| `.downloadmovie <title>` | Downloads the best matching Internet Archive or Wikimedia Commons film with an explicit public-domain, CC0, CC BY, or CC BY-SA license and resolution of at least 1920×1080. Files above `MAX_FREE_MOVIE_BYTES` (default 700 MiB) are returned as direct links. |
 
 Providers live in `src/lib/downloader.js` and `src/lib/movies.js`; add another source there and expose it from a plugin file.
 
@@ -451,4 +454,4 @@ Members: `/pair 2547XXXXXXXX`, `/mysessions`, `/delpair <number>`.
 
 Admin: `/sessions` (with delete / restrict / restart buttons), `/delsession`, `/restart`, `/restrict`, `/unrestrict`, `/restricted`, `/ban`, `/unban`, `/users`, `/setlimit`, `/pairing on|off`, `/maintenance on|off`, `/broadcast`, `/backup`, `/stats`.
 
-**Sessions live in Telegram.** Every login is uploaded as a file to your admin chat (or `TELEGRAM_STORAGE_CHAT_ID`) with a pinned index file. On every start the bot reads the pinned index, downloads the sessions and brings every number back online — even after a reinstall or redeploy. Do not delete or unpin the `white-md-index.json` message.
+**Sessions are backed up to Telegram on demand.** The bot no longer posts a separate file for every login automatically. Use the admin menu’s **Backup now** button (or `/backup`) to save all linked sessions in one compressed file in your storage chat; the bot keeps a pinned index and restores the saved sessions after restart or redeploy. **Restore backup** (or `/restore`) restores missing local session files and starts those bots. Do not delete the pinned `white-md-index.json` message or the latest `white-md-sessions.backup.gz` file. New or changed logins are not stored remotely until you run a backup.

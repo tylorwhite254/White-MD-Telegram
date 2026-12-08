@@ -18,6 +18,16 @@ module.exports = {
     }
 
     const enabled = value === 'on'
+    if (enabled) {
+      const privacy = await socket.fetchPrivacySettings(true)
+      if (privacy.readreceipts !== 'all') {
+        await socket.sendMessage(jid, {
+          text: `Autoviewstatus needs WhatsApp read receipts enabled to send status-view receipts. Run ${prefix}readreceipts all, then ${prefix}autostatus on.`
+        }, { quoted: message })
+        return
+      }
+    }
+
     config.setAutoViewStatus(enabled)
     await socket.sendMessage(jid, {
       text: enabled

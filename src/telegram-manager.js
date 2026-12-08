@@ -2,9 +2,8 @@
 
 // BOT_MODE=telegram
 // People pair their WhatsApp number by chatting to your Telegram bot (/pair 2547...).
-// Each paired number runs as its own WhiteMD Beta bot. Every login is saved as a file inside a private
-// Telegram chat (your admin chat by default), with a pinned index, so a redeploy on Pterodactyl
-// downloads them again and brings every bot back online with no re-pairing.
+// Each paired number runs as its own WhiteMD Beta bot. Admins manually save all logins
+// as one compressed Telegram document, referenced by a pinned index for redeploy restores.
 require('dotenv').config()
 const fs = require('node:fs')
 const path = require('node:path')
@@ -13,6 +12,7 @@ const { spawn } = require('node:child_process')
 const express = require('express')
 const tg = require('./lib/telegram-api')
 const { pack, unpack } = require('./lib/session-backup')
+const { decodeSessions, encodeSessions } = require('./lib/telegram-session-archive')
 const { numberProblem } = require('./lib/pairing')
 const { resolvePublicPort } = require('./lib/hosting')
 
@@ -35,7 +35,7 @@ const MAX_SESSIONS = Number(process.env.MAX_SESSIONS) > 0
   ? Number(process.env.MAX_SESSIONS)
   : Math.max(5, Math.floor((require('os').totalmem() * 0.85) / (130 * 1024 * 1024)))
 const BASE_CHILD_PORT = Number(process.env.SESSION_BASE_PORT || 4100)
-const BACKUP_INTERVAL = Number(process.env.TELEGRAM_BACKUP_INTERVAL_MS || 5 * 60 * 1000)
+const SESSION_CHECK_INTERVAL = Number(process.env.TELEGRAM_SESSION_CHECK_INTERVAL_MS || process.env.TELEGRAM_BACKUP_INTERVAL_MS || 5 * 60 * 1000)
 const BOT_NAME = process.env.BOT_NAME || 'WhiteMD Beta'
 let shuttingDown = false
 
@@ -53,7 +53,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 // ---------- Index stored in Telegram (pinned document in the storage chat) ----------
 let db = {
   version: 1,
-  sessions: {},          // phone -> { owner, ownerName, fileId, msgId, hash, pairedAt }
+  sessions: {},          // phone -> { owner, ownerName, fileId, msgId, hash, bundle, pairedAt }
   users: {},             // tgId -> { name, username, banned, joinedAt }
   restrictedPhones: [],  // numbers that may not be paired
   admins: [],            // extra admins added from Telegram
@@ -87,7 +87,7 @@ function saveIndexSoon() {
 
 function saveIndex() {
   indexSaving = indexSaving.then(async () => {
-    if (!STORAGE_CHAT) return
+    if (!STORAGE_CHAT) return false
     try {
       const msg = await tg.sendDocument(STORAGE_CHAT, 'white-md-index.json', Buffer.from(JSON.stringify(db, null, 1)),
         `🗂 ${BOT_NAME} index · ${Object.keys(db.sessions).length} session(s). Keep this pinned, do not delete.`)
@@ -95,45 +95,85 @@ function saveIndex() {
       const old = indexMsgId
       indexMsgId = msg.message_id
       if (old) await tg.call('deleteMessage', { chat_id: STORAGE_CHAT, message_id: old }).catch(() => {})
-    } catch (error) { console.error('[telegram] index save failed:', error.message) }
+      return true
+    } catch (error) {
+      console.error('[telegram] index save failed:', error.message)
+      return false
+    }
   })
   return indexSaving
 }
 
-/** Uploads the session folder to Telegram when it changed. */
-async function uploadSession(phone, force = false) {
-  const rec = db.sessions[phone]
-  if (!rec || !STORAGE_CHAT) return false
-  const packed = pack(path.join(SESSIONS_DIR, phone))
-  if (!packed || (!force && rec.hash === packed.hash)) return false
-  const msg = await tg.sendDocument(STORAGE_CHAT, `${phone}.session`, Buffer.from(packed.data),
-    `💾 session ${phone}`)
-  const oldMsg = rec.msgId
-  Object.assign(rec, { fileId: msg.document.file_id, msgId: msg.message_id, hash: packed.hash, savedAt: Date.now() })
-  if (oldMsg) await tg.call('deleteMessage', { chat_id: STORAGE_CHAT, message_id: oldMsg }).catch(() => {})
-  saveIndexSoon()
-  return true
+/** Sends one combined Telegram document only when an admin requests a backup. */
+async function backupSessions() {
+  if (!STORAGE_CHAT) throw new Error('Set TELEGRAM_STORAGE_CHAT_ID or TELEGRAM_ADMIN_ID to enable Telegram backups.')
+  const sessions = {}
+  for (const [phone, rec] of Object.entries(db.sessions)) {
+    if (rec.pending) continue
+    const packed = pack(path.join(SESSIONS_DIR, phone))
+    if (packed) sessions[phone] = packed
+  }
+  const phones = Object.keys(sessions)
+  if (!phones.length) return 0
+
+  const buffer = encodeSessions(sessions)
+  if (buffer.length > 49 * 1024 * 1024) {
+    throw new Error('Combined backup exceeds Telegram’s 49 MB upload limit.')
+  }
+  const msg = await tg.sendDocument(
+    STORAGE_CHAT,
+    'white-md-sessions.backup.gz',
+    buffer,
+    `💾 ${BOT_NAME} backup · ${phones.length} session(s) · ${new Date().toISOString()}`
+  )
+  const previousMessages = new Set(phones.map((phone) => db.sessions[phone].msgId).filter(Boolean))
+  for (const phone of phones) {
+    Object.assign(db.sessions[phone], {
+      fileId: msg.document.file_id,
+      msgId: msg.message_id,
+      hash: sessions[phone].hash,
+      bundle: 1,
+      savedAt: Date.now()
+    })
+  }
+  if (!(await saveIndex())) throw new Error('Could not save the Telegram backup index.')
+  for (const messageId of previousMessages) {
+    if (messageId !== msg.message_id) await tg.call('deleteMessage', { chat_id: STORAGE_CHAT, message_id: messageId }).catch(() => {})
+  }
+  return phones.length
 }
 
 async function forgetSession(phone) {
   const rec = db.sessions[phone]
   delete db.sessions[phone]
-  if (rec?.msgId && STORAGE_CHAT) await tg.call('deleteMessage', { chat_id: STORAGE_CHAT, message_id: rec.msgId }).catch(() => {})
+  const stillReferenced = rec?.msgId && Object.values(db.sessions).some((session) => session.msgId === rec.msgId)
+  if (rec?.msgId && !stillReferenced && STORAGE_CHAT) await tg.call('deleteMessage', { chat_id: STORAGE_CHAT, message_id: rec.msgId }).catch(() => {})
   saveIndexSoon()
 }
 
 async function restoreAll() {
+  const archiveCache = new Map()
+  const restored = []
   for (const [phone, rec] of Object.entries(db.sessions)) {
     const dir = path.join(SESSIONS_DIR, phone)
     if (fs.existsSync(path.join(dir, 'auth', 'creds.json')) || hasCreds(dir)) continue
     if (!rec.fileId) continue
     try {
-      const data = (await tg.downloadFile(rec.fileId)).toString('utf8')
+      let data
+      if (rec.bundle === 1) {
+        if (!archiveCache.has(rec.fileId)) archiveCache.set(rec.fileId, decodeSessions(await tg.downloadFile(rec.fileId)))
+        data = archiveCache.get(rec.fileId)[phone]?.data
+        if (!data) continue
+      } else {
+        data = (await tg.downloadFile(rec.fileId)).toString('utf8')
+      }
       fs.mkdirSync(dir, { recursive: true })
       unpack(data, dir)
+      restored.push(phone)
       console.log(`[telegram] restored session ${phone}`)
     } catch (error) { console.error(`[telegram] restore ${phone} failed:`, error.message) }
   }
+  return restored
 }
 
 function hasCreds(dir) {
@@ -274,10 +314,8 @@ async function watchConnect(phone, chat, uid) {
       s.everConnected = true
       const rec = db.sessions[phone]
       if (rec) { delete rec.pending; rec.owner = rec.owner || uid }
-      await sleep(5000) // let WhatsApp finish writing the login keys
-      try { await uploadSession(phone, true) } catch (error) { console.error(`[telegram] upload ${phone}:`, error.message) }
       saveIndexSoon()
-      await send(chat, `✅ <b>${esc(BOT_NAME)}</b> is now live on <code>+${phone}</code>!\nSend <code>${esc(st.prefix || '.')}menu</code> in WhatsApp to see the commands.`)
+      await send(chat, `✅ <b>${esc(BOT_NAME)}</b> is now live on <code>+${phone}</code>!\nSend <code>${esc(st.prefix || '.')}menu</code> in WhatsApp to see the commands.\nAdmins can save all sessions with the 💾 Backup now button.`)
       if (!isAdmin(uid)) await notifyAdmins(`🆕 New pairing: <code>+${phone}</code> by ${userLabel(uid)}`)
       return
     }
@@ -320,7 +358,8 @@ const ADMIN_HELP = [
   '/pairing on|off — open or close pairing for members',
   '/maintenance on|off — close the bot for members',
   '/broadcast <code>text</code> — message every Telegram user',
-  '/backup — save every session to Telegram now',
+  '/backup — manually save all sessions as one Telegram backup file',
+  '/restore — restore missing session files from Telegram and restart them',
   '/stats — server overview',
   '/addadmin <code>tg_id</code> — make someone an admin',
   '/deladmin <code>tg_id</code> — remove an admin', '/admins — list admins',
@@ -346,7 +385,8 @@ function menuKeyboard(admin) {
   if (admin) rows.push(
     [{ text: '📋 Sessions', callback_data: 'cmd:/sessions' }, { text: '📊 Stats', callback_data: 'cmd:/stats' }],
     [{ text: '👥 Users', callback_data: 'cmd:/users' }, { text: '👑 Admins', callback_data: 'cmd:/admins' }],
-    [{ text: '💾 Backup now', callback_data: 'cmd:/backup' }, { text: '⛔ Restricted', callback_data: 'cmd:/restricted' }],
+    [{ text: '💾 Backup now', callback_data: 'cmd:/backup' }, { text: '♻️ Restore backup', callback_data: 'cmd:/restore' }],
+    [{ text: '⛔ Restricted', callback_data: 'cmd:/restricted' }],
     [{ text: db.settings.pairingOpen ? '🔒 Close pairing' : '🔓 Open pairing', callback_data: `cmd:/pairing ${db.settings.pairingOpen ? 'off' : 'on'}` },
       { text: db.settings.maintenance ? '✅ End maintenance' : '🔧 Maintenance', callback_data: `cmd:/maintenance ${db.settings.maintenance ? 'off' : 'on'}` }]
   )
@@ -526,10 +566,28 @@ async function handleCommand(msg) {
       return send(chat, `📢 Sent to ${ok} user(s).`)
     }
     case '/backup': {
-      let n = 0
-      for (const p of Object.keys(db.sessions)) { try { if (await uploadSession(p, true)) n++ } catch {} }
-      await saveIndex()
-      return send(chat, `💾 Saved ${n} session(s) to Telegram.`)
+      try {
+        const n = await backupSessions()
+        return send(chat, n ? `💾 Saved ${n} session(s) in one backup file in the storage chat.` : 'No linked sessions are ready to back up.')
+      } catch (error) {
+        console.error('[telegram] manual backup failed:', error.message)
+        return send(chat, `❌ Backup failed: ${esc(error.message)}`)
+      }
+    }
+    case '/restore': {
+      try {
+        const restored = await restoreAll()
+        let started = 0
+        for (const [phone, rec] of Object.entries(db.sessions)) {
+          if (rec.pending || db.restrictedPhones.includes(phone) || procs.has(phone) || !hasCreds(path.join(SESSIONS_DIR, phone))) continue
+          startSession(phone)
+          started++
+        }
+        return send(chat, `♻️ Restored ${restored.length} session file(s) and started ${started} bot(s).`)
+      } catch (error) {
+        console.error('[telegram] manual restore failed:', error.message)
+        return send(chat, `❌ Restore failed: ${esc(error.message)}`)
+      }
     }
     case '/stats': {
       let online = 0
@@ -616,7 +674,7 @@ process.on('uncaughtException', (e) => console.error('[telegram] uncaught except
   void poll()
 })()
 
-// Save changed sessions to Telegram, and notice numbers the owner unlinked from their phone.
+// Notice numbers the owner unlinked from their phone. Session backups are manual via /backup.
 setInterval(async () => {
   for (const [phone, s] of procs) {
     const dir = path.join(SESSIONS_DIR, phone)
@@ -627,9 +685,8 @@ setInterval(async () => {
       if (owner) await send(owner, `⚠️ <code>+${phone}</code> was logged out from WhatsApp. Send /pair ${phone} to link it again.`)
       continue
     }
-    if (db.sessions[phone] && !db.sessions[phone].pending) { try { await uploadSession(phone) } catch (e) { console.error(`[telegram] backup ${phone}:`, e.message) } }
   }
-}, BACKUP_INTERVAL).unref()
+}, SESSION_CHECK_INTERVAL).unref()
 
 // Small web endpoint so Pterodactyl / uptime checks see the server as running.
 const app = express()
@@ -643,9 +700,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     const children = [...procs.values()]
     for (const s of children) { s.stopping = true; try { s.proc.kill('SIGTERM') } catch {} }
     await sleep(2500)
-    // Final save so the newest login keys survive the restart.
+    // Persist the index; session documents are uploaded only when an admin requests a backup.
     await Promise.race([
-      (async () => { for (const p of Object.keys(db.sessions)) { try { await uploadSession(p) } catch {} } clearTimeout(indexTimer); await saveIndex() })(),
+      (async () => { clearTimeout(indexTimer); await saveIndex() })(),
       sleep(9000)
     ])
     process.exit(0)

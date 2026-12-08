@@ -36,6 +36,7 @@ const { followChannel, joinGroup, addPrivateContact, inviteCode } = require('./l
 const { installPlugin, listPlugins: listCustomPlugins, removePlugin } = require('./lib/plugin-installer')
 const { shouldReplaceDuplicate } = require('./lib/plugin-priority')
 const { messageDeduplicationKey } = require('./lib/message-key')
+const { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey } = require('./lib/message-upsert')
 const { containsViewOnce, recoverMedia } = require('./lib/media-recovery')
 const {
   isUserBanned,
@@ -892,8 +893,8 @@ function styleReplyPending(jid) {
 function getMenuStyle() {
   const style = loadSettings().menuStyle
   if (MENU_STYLE_NAMES[style]) return style
-  const envStyle = String(process.env.MENU_STYLE || 'number').toLowerCase()
-  return MENU_STYLE_NAMES[envStyle] ? envStyle : 'number'
+  const envStyle = String(process.env.MENU_STYLE || 'list').toLowerCase()
+  return MENU_STYLE_NAMES[envStyle] ? envStyle : 'list'
 }
 
 function setMenuStyle(style) {
@@ -1153,21 +1154,30 @@ function startCommandLoader(jid, quoted, command, plugin) {
 }
 
 async function handleMessage(message) {
-  if (!message?.message) return
-
-  const jid = message.key.remoteJid
+  const jid = message?.key?.remoteJid
   if (!jid) return
 
-  if (jid === 'status@broadcast') {
+  if (isStatusMessage(message)) {
     if (message.key.fromMe) return
     if (isAutoViewStatusEnabled()) {
-      try {
-        await socket.readMessages([message.key])
-      } catch (error) {
-        logger.warn({ err: error, statusId: message.key.id, participant: message.key.participant }, 'Automatic status view failed')
+      const readKey = statusReadKey(message)
+      if (!readKey) {
+        logger.warn({
+          statusId: message.key.id,
+          remoteJid: jid,
+          statusKind: message.statusKind,
+          participant: message.key.participant || message.key.participantAlt || message.participant
+        }, 'Cannot mark status as viewed because its receipt key is incomplete')
+      } else {
+        try {
+          await socket.readMessages([readKey])
+          logger.info({ statusId: readKey.id, statusKind: message.statusKind || 'personal' }, 'Automatically marked status as viewed')
+        } catch (error) {
+          logger.warn({ err: error, statusId: readKey.id, participant: readKey.participant, statusKind: message.statusKind }, 'Automatic status view failed')
+        }
       }
     }
-    if (isAutoLikeStatusEnabled()) {
+    if (isPersonalStatus(message) && isAutoLikeStatusEnabled()) {
       try {
         // The reaction must be addressed to the person who posted the status;
         // WhatsApp drops one sent to the status broadcast address itself.
@@ -1188,6 +1198,8 @@ async function handleMessage(message) {
     }
     return
   }
+
+  if (!message.message) return
 
   if (isAutoRecordEnabled() && !message.key.fromMe) {
     try {
@@ -1726,12 +1738,10 @@ async function connectToWhatsApp() {
   })
 
   currentSocket.ev.on('messages.upsert', async ({ messages, type }) => {
-    // Messages sent by the linked account can be delivered as `append`, while
-    // incoming live messages normally arrive as `notify`. Process both so the
-    // owner can use commands from their own WhatsApp chat as well.
-    if (socket !== currentSocket || (type !== 'notify' && type !== 'append')) return
+    if (socket !== currentSocket) return
     for (const message of messages) {
       try {
+        if (!shouldProcessMessageUpsert(type, message)) continue
         const deduplicationKey = messageDeduplicationKey(message?.key)
         if (deduplicationKey && handledMessageIds.has(deduplicationKey)) continue
         if (deduplicationKey) {
@@ -1740,6 +1750,10 @@ async function connectToWhatsApp() {
             const oldest = handledMessageIds.values().next().value
             handledMessageIds.delete(oldest)
           }
+        }
+        if (isStatusMessage(message)) {
+          await handleMessage(message)
+          continue
         }
         await processProtectedMessage(message)
         forwardViewOnceToOwner(message, message?.key?.remoteJid || '').catch(() => {})

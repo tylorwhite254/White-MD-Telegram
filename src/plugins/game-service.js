@@ -25,7 +25,7 @@ module.exports = {
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
         if (!data.games?.length) return reply('No games matched. The default catalogue contains SuperTuxKart; the owner can add legal downloads with GAMES_CATALOG_FILE.')
-        return reply(`*WhiteMD Beta Games*\n\n${data.games.map((game) => `• *${game.title}*\n  ${prefix}game ${game.id}`).join('\n\n')}`)
+        return reply(`*WhiteMD Beta Games*\n\n${data.games.map((game) => `• *${game.title}*\n  ${prefix}game ${game.id}`).join('\n\n')}\n\n🎴 Play live Blackjack with virtual coins: ${prefix}blackjack`)
       }
       if (command === 'game') {
         const id = String(args[0] || '').toLowerCase()
