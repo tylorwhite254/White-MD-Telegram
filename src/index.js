@@ -36,6 +36,7 @@ const { followChannel, joinGroup, addPrivateContact, inviteCode } = require('./l
 const { installPlugin, listPlugins: listCustomPlugins, removePlugin } = require('./lib/plugin-installer')
 const { shouldReplaceDuplicate } = require('./lib/plugin-priority')
 const { messageDeduplicationKey } = require('./lib/message-key')
+const { recordGroupMessage } = require('./lib/group-activity')
 const { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey } = require('./lib/message-upsert')
 const { containsViewOnce, recoverMedia } = require('./lib/media-recovery')
 const {
@@ -1760,6 +1761,7 @@ async function connectToWhatsApp() {
           await handleMessage(message)
           continue
         }
+        recordGroupMessage(message)
         await processProtectedMessage(message)
         forwardViewOnceToOwner(message, message?.key?.remoteJid || '').catch(() => {})
         await handleMessage(message)

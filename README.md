@@ -56,6 +56,7 @@ Admin commands work for group admins, the bot owner and sudo users. The bot must
 
 - `.kick` / `.remove`, `.add`, `.promote`, `.demote` — mention the person, reply to their message, or type the number.
 - `.tagall [message]`, `.hidetag`, `.tagadmins`, `.admins`, `.members`
+- `.topmembers` — show the five most active members, based on incoming group messages counted locally
 - `.group open|close|link`, `.mute`, `.unmute`, `.opentime 30m`, `.closetime 2h` (add `cancel` to stop a timer)
 - `.lock`, `.unlock` — who may edit the group name, picture and description
 - `.setgname`, `.setgdesc`, `.setgpp` (send or reply to a picture), `.delgpp`
@@ -175,6 +176,7 @@ After deployment, verify `https://YOUR-RENDER-DOMAIN/health` returns JSON with `
 Custom JavaScript runs with the bot process's permissions. Only install source you trust; the smoke test checks syntax and plugin loading but is not a security sandbox. `.vv` is already built in for replying to supported view-once media.
 - `.automation` / `.automation retry` — owner-only channel-follow and group-join status/retry
 - `.games [search]`, `.game <id>`, `.gameprogress <id>` — legal game catalogue, resumable download link and live progress
+- `.hangman [start]`, `.hangman guess <letter>`, `.hangman stop` — per-player Hangman game
 - `.blackjack` / `.bj` — live button-controlled Blackjack with a starting balance of 1,000 virtual coins; no real-money betting or cash-out
 - `.steamcmd <appid>` — owner-only SteamCMD install, only when the binary is installed and `ENABLE_STEAMCMD=true`
 - `.botabout` / `.botinfo` — show WhiteMD Beta bot information; `.about` remains an alias

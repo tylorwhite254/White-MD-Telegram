@@ -14,7 +14,7 @@ const GAME_LIST = [
   '.rps rock|paper|scissors — rock paper scissors',
   '.math — arithmetic challenge',
   '.snake — snake game instructions',
-  '.hangman — word puzzle',
+  '.hangman [start] — play Hangman; use .hangman guess <letter> or .hangman stop',
   '.2048 — 2048 game instructions',
   '.puzzle — random puzzle',
   '.breakout — breakout game instructions',
@@ -45,15 +45,88 @@ const PUZZLES = [
   'What has many teeth but cannot bite? Answer: a comb.'
 ]
 
+const HANGMAN_WORDS = [
+  'planet', 'lantern', 'orchard', 'compass', 'whisper', 'journey',
+  'thunder', 'library', 'diamond', 'painter', 'harvest', 'puzzle'
+]
+const HANGMAN_STAGES = [
+  ' +---+\n |   |\n     |\n     |\n     |\n=======',
+  ' +---+\n |   |\n O   |\n     |\n     |\n=======',
+  ' +---+\n |   |\n O   |\n |   |\n     |\n=======',
+  ' +---+\n |   |\n O   |\n/|   |\n     |\n=======',
+  ' +---+\n |   |\n O   |\n/|\\  |\n     |\n=======',
+  ' +---+\n |   |\n O   |\n/|\\  |\n/    |\n=======',
+  ' +---+\n |   |\n O   |\n/|\\  |\n/ \\  |\n======='
+]
+const hangmanGames = new Map()
+
 function random(items) {
   return items[Math.floor(Math.random() * items.length)]
+}
+
+function hangmanKey(jid, sender) {
+  return `${jid}:${sender || jid}`
+}
+
+function hangmanProgress(game) {
+  const masked = [...game.word].map((letter) => game.guessed.has(letter) ? letter : '_').join(' ')
+  const missed = [...game.guessed].filter((letter) => !game.word.includes(letter))
+  return `${HANGMAN_STAGES[missed.length]}\n\n${masked}\n\nWrong guesses (${missed.length}/6): ${missed.join(', ') || 'none'}`
+}
+
+async function handleHangman({ socket, jid, message, args, sender }) {
+  const key = hangmanKey(jid, sender)
+  const action = String(args[0] || '').toLowerCase()
+
+  if (action === 'stop' || action === 'quit') {
+    const game = hangmanGames.get(key)
+    if (!game) return socket.sendMessage(jid, { text: 'You do not have a Hangman game in progress.' }, { quoted: message })
+    hangmanGames.delete(key)
+    return socket.sendMessage(jid, { text: `Game stopped. The word was *${game.word}*.` }, { quoted: message })
+  }
+
+  if (!action || action === 'start') {
+    if (hangmanGames.has(key)) {
+      return socket.sendMessage(jid, { text: `You already have a game in progress.\n${hangmanProgress(hangmanGames.get(key))}\n\nGuess with .hangman guess <letter>.` }, { quoted: message })
+    }
+    const word = random(HANGMAN_WORDS)
+    const game = { word, guessed: new Set() }
+    hangmanGames.set(key, game)
+    return socket.sendMessage(jid, { text: `*Hangman started!*\n${hangmanProgress(game)}\n\nGuess with .hangman guess <letter>.` }, { quoted: message })
+  }
+
+  if (action !== 'guess' || !/^[a-z]$/i.test(args[1] || '')) {
+    return socket.sendMessage(jid, { text: 'Usage: .hangman [start] | .hangman guess <letter> | .hangman stop' }, { quoted: message })
+  }
+
+  const game = hangmanGames.get(key)
+  if (!game) {
+    return socket.sendMessage(jid, { text: 'No game in progress. Start one with .hangman.' }, { quoted: message })
+  }
+  const letter = args[1].toLowerCase()
+  if (game.guessed.has(letter)) {
+    return socket.sendMessage(jid, { text: `You already guessed "${letter}".` }, { quoted: message })
+  }
+
+  game.guessed.add(letter)
+  const progress = hangmanProgress(game)
+  const missed = [...game.guessed].filter((guess) => !game.word.includes(guess))
+  if ([...game.word].every((character) => game.guessed.has(character))) {
+    hangmanGames.delete(key)
+    return socket.sendMessage(jid, { text: `🎉 You won! The word was *${game.word}*.` }, { quoted: message })
+  }
+  if (missed.length >= 6) {
+    hangmanGames.delete(key)
+    return socket.sendMessage(jid, { text: `${progress}\n\nGame over. The word was *${game.word}*.` }, { quoted: message })
+  }
+  return socket.sendMessage(jid, { text: `${progress}\n\n${game.word.includes(letter) ? 'Good guess!' : 'Not in the word.'}` }, { quoted: message })
 }
 
 module.exports = {
   command: COMMANDS,
   description: 'games and game catalog',
 
-  async execute({ socket, jid, args, command }) {
+  async execute({ socket, jid, args = [], command, message }) {
     if (command === 'games' || command === 'game') {
       await socket.sendMessage(jid, { text: `*WhiteMD Beta Games*\n\n${GAME_LIST.join('\n')}` })
       return
@@ -102,8 +175,15 @@ module.exports = {
       return
     }
 
-    if (command === 'puzzle' || command === 'hangman') {
-      await socket.sendMessage(jid, { text: `*${command === 'hangman' ? 'Hangman' : 'Puzzle'}*\n\n${random(PUZZLES)}` })
+    if (command === 'hangman') {
+      const participant = message?.key?.participantPn || message?.key?.participantAlt || message?.key?.participant
+      const sender = message?.key?.fromMe ? 'bot-owner' : participant || jid
+      await handleHangman({ socket, jid, args, message, sender })
+      return
+    }
+
+    if (command === 'puzzle') {
+      await socket.sendMessage(jid, { text: `*Puzzle*\n\n${random(PUZZLES)}` })
       return
     }
 
