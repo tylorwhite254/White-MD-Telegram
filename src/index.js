@@ -546,13 +546,18 @@ function loadPlugins() {
   return loaded
 }
 
-async function addCustomFunction(command, source) {
+async function addCustomFunction(command, source, { rejectDuplicates = false } = {}) {
   const previousFile = customPluginFiles.get(command)
   if (plugins.has(command) && !previousFile) throw new Error(`The ${commandPrefix}${command} command is built in and cannot be replaced.`)
   const previousSource = previousFile && fs.existsSync(path.join(CUSTOM_PLUGIN_DIR, previousFile))
     ? fs.readFileSync(path.join(CUSTOM_PLUGIN_DIR, previousFile), 'utf8')
     : null
-  const installed = await installPlugin(source, command, { root: path.resolve(__dirname, '..'), customPluginDir: CUSTOM_PLUGIN_DIR })
+  const installed = await installPlugin(source, command, {
+    root: path.resolve(__dirname, '..'),
+    customPluginDir: CUSTOM_PLUGIN_DIR,
+    rejectDuplicates,
+    isCommandRegistered: (name) => plugins.has(name.toLowerCase())
+  })
   if (previousFile) {
     for (const [name, file] of customPluginFiles) {
       if (file === previousFile) { customPluginFiles.delete(name); plugins.delete(name) }
@@ -1360,7 +1365,7 @@ async function handleMessage(message) {
         prefix: commandPrefix,
         text,
         isOwner: ownerOrSudo,
-        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, setAutoLikeStatus, setStatusEmoji, getStatusEmoji, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
+        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, isAutoViewStatusEnabled, setAutoLikeStatus, isAutoLikeStatusEnabled, setStatusEmoji, getStatusEmoji, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, isCommandRegistered: (name) => plugins.has(String(name || '').toLowerCase()), runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
         logger
       })
       logger.info({ command, plugin: plugin.__filename, from: jidToNumber(jid), group: isGroup(jid) }, 'Plugin handled')

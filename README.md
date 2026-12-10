@@ -65,7 +65,7 @@ Admin commands work for group admins, the bot owner and sudo users. The bot must
 - `.del` (reply to a message), `.warn`, `.warnings`, `.resetwarn`
 - `.antilink`, `.antibadword on|off|add|remove|list|action delete|kick`
 - `.autowelcome`, `.autogoodbye`
-- `.autostatus on|off`, `.autolikestatus on|off`, `.statusemoji 🔥`
+- `.autostatus on|off`, `.autostatus react on|off`, `.autostatus` to view both settings; `.autolikestatus on|off` remains available
 
 ## Docker
 
@@ -168,8 +168,11 @@ After deployment, verify `https://YOUR-RENDER-DOMAIN/health` returns JSON with `
 - `.shareAPI` — owner-only ZIP containing the secret-free WhiteMD Beta API catalog
 - `.plugin` — owner-only ZIP containing the current `src/plugins/*.js` plugin sources
 - `.sharewhitemd` — owner-only complete current source ZIP, including custom functions but excluding sessions, `.env`, credentials, downloads, dependencies, and runtime data
-- `.addfunc <name>` — owner-only install from a replied `.js` document or pasted CommonJS plugin; syntax and loading tests run before activation. Re-adding an existing custom name replaces it after tests; built-ins are protected. Install only code you trust because JavaScript runs with the bot process's privileges.
-- `.addfunc list` / `.addfunc remove <name>` — list or remove custom functions; custom functions reload from persistent storage after restart
+- `.addplugin <name>` — owner-only install from a replied `.js` document or pasted supported plugin source; syntax, export shape, and command collisions are checked before activation. Existing plugin names or aliases are rejected without changing the installed plugin. CommonJS `module.exports`, `export default`, `execute(context)`, and legacy `handler(sock, message, args, context)` plugins are supported; arbitrary JavaScript cannot be safely or reliably rewritten automatically.
+- `.addplugin list` / `.addplugin remove <name>` — list or remove custom plugins; custom plugins reload from persistent storage after restart
+- `.addfunc <name>` / `.addfunc list` / `.addfunc remove <name>` — backward-compatible installer; re-adding a custom function replaces it after tests. Built-ins are protected.
+
+Custom JavaScript runs with the bot process's permissions. Only install source you trust; the smoke test checks syntax and plugin loading but is not a security sandbox. `.vv` is already built in for replying to supported view-once media.
 - `.automation` / `.automation retry` — owner-only channel-follow and group-join status/retry
 - `.games [search]`, `.game <id>`, `.gameprogress <id>` — legal game catalogue, resumable download link and live progress
 - `.blackjack` / `.bj` — live button-controlled Blackjack with a starting balance of 1,000 virtual coins; no real-money betting or cash-out

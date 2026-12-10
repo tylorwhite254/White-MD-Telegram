@@ -63,9 +63,13 @@ async function testPluginSource(source, commandName, { root }) {
   }
 }
 
-async function installPlugin(source, commandName, { root, customPluginDir }) {
+async function installPlugin(source, commandName, { root, customPluginDir, rejectDuplicates = false, isCommandRegistered = () => false }) {
   const command = normalizeCommand(commandName)
   const tested = await testPluginSource(source, command, { root })
+  if (rejectDuplicates) {
+    const existing = tested.report.commands.find((name) => isCommandRegistered(name))
+    if (existing) throw new Error(`Plugin already exists: ${existing}`)
+  }
   fs.mkdirSync(customPluginDir, { recursive: true })
   const target = path.join(customPluginDir, `${command}.js`)
   const temporary = `${target}.${process.pid}.tmp`
