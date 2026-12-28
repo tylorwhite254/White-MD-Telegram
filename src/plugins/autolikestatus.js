@@ -21,7 +21,7 @@ module.exports = {
     config.setAutoLikeStatus(enabled)
     await socket.sendMessage(jid, {
       text: enabled
-        ? `Autolikestatus is now ON. White MD will react with ${process.env.AUTO_STATUS_REACTION || '❤️'}.`
+        ? `Autolikestatus is now ON. WhiteMD Beta will react with ${process.env.AUTO_STATUS_REACTION || '❤️'}.`
         : 'Autolikestatus is now OFF.'
     })
   }

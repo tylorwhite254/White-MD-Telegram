@@ -28,7 +28,7 @@ async function groupAccess({ socket, message, jid, config }) {
   if (!jid.endsWith('@g.us')) return { error: 'This command can only be used in a group.' }
   const access = await sharedAccess.groupAccess({ socket, jid, message, config })
   if (!isOwner(message, config) && !access.senderIsAdmin) return { error: 'Only group admins or the bot owner can configure anti-link rules.' }
-  if (!access.botIsAdmin) return { error: 'Please make White MD a group administrator first.' }
+  if (!access.botIsAdmin) return { error: 'Please make WhiteMD Beta a group administrator first.' }
   return { metadata: access.metadata }
 }
 

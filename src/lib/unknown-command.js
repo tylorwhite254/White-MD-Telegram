@@ -1,7 +1,7 @@
 'use strict'
 
 async function sendUnknownCommand({ socket, jid, message, prefix, gifUrl, logger }) {
-  const caption = `Type ${prefix}menu to see commands available on White MD.`
+  const caption = `Type ${prefix}menu to see commands available on WhiteMD Beta.`
   try {
     await socket.sendMessage(jid, {
       video: { url: gifUrl },

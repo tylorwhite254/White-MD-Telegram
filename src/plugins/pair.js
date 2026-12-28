@@ -11,7 +11,7 @@ module.exports = {
     const isOwner = Boolean(message?.key?.fromMe || (ownerNumber && senderNumber === ownerNumber))
 
     if (!isOwner) {
-      await socket.sendMessage(jid, { text: 'Only the White MD owner can request a pairing code.' }, { quoted: message })
+      await socket.sendMessage(jid, { text: 'Only the WhiteMD Beta owner can request a pairing code.' }, { quoted: message })
       return
     }
 
@@ -25,7 +25,7 @@ module.exports = {
 
     if (typeof config?.requestPairingCode !== 'function') {
       await socket.sendMessage(jid, {
-        text: 'Pairing is not ready yet. Try again in a few seconds while White MD reconnects.'
+        text: 'Pairing is not ready yet. Try again in a few seconds while WhiteMD Beta reconnects.'
       }, { quoted: message })
       return
     }
@@ -33,13 +33,13 @@ module.exports = {
     const result = await config.requestPairingCode(number)
     if (result?.ok && result.code) {
       await socket.sendMessage(jid, {
-        text: `White MD pairing code for +${result.number}: ${result.code}\n\nOn the phone, open WhatsApp > Linked devices > Link a device > Link with phone number and enter this code. White MD will come online automatically after the phone accepts it.`
+        text: `WhiteMD Beta pairing code for +${result.number}: ${result.code}\n\nOn the phone, open WhatsApp > Linked devices > Link a device > Link with phone number and enter this code. WhiteMD Beta will come online automatically after the phone accepts it.`
       }, { quoted: message })
       return
     }
 
     const text = result?.reason === 'already-registered'
-      ? 'This White MD session is already registered. A new pairing code can only be requested after the current auth_info session is cleared and White MD is started in pairing mode.'
+      ? 'This WhiteMD Beta session is already registered. A new pairing code can only be requested after the current auth_info session is cleared and WhiteMD Beta is started in pairing mode.'
       : result?.reason === 'busy'
         ? 'A pairing-code request is already in progress. Wait for that code before trying again.'
         : result?.reason === 'request-failed'

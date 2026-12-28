@@ -10,12 +10,14 @@ const { askChatGPT } = require('./lib/chatgpt')
 const { enforceAntiLinks } = require('./lib/anti-links')
 const { enforceBadWords } = require('./lib/bad-words')
 const { resolvePublicPort, resolvePublicBase } = require('./lib/hosting')
-const { reconnectDelay, watchdogAction } = require('./lib/stability')
+const { reconnectDelay, watchdogAction, conflictDelay } = require('./lib/stability')
+const { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, collectMenuStats, statsHeader, iphoneMenu } = require('./lib/menu-presentation')
+const { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure } = require('./lib/reliability')
 const { createPairing, isLinked, numberProblem } = require('./lib/pairing')
 const { senderIds, pnForJid, rememberPair, rememberParticipants, isLid } = require('./lib/group-admin')
 const { extractButtonId, sendButtons, withAutoButtons, unwrap: unwrapContent } = require('./lib/buttons')
-const { buildPingCard } = require('./lib/ping-card')
-const { verifiedQuote, channelContext } = require('./lib/message-style')
+const { buildPingCard, buildPlanetCard } = require('./lib/ping-card')
+const { verifiedQuote, menuQuote, channelContext } = require('./lib/message-style')
 const consoleChat = require('./lib/console-chat')
 const {
   AUTH_DIR,
@@ -35,6 +37,9 @@ const { handleAutoReply } = require('./plugins/extra-commands')
 const { followChannel, joinGroup, addPrivateContact, inviteCode } = require('./lib/connection-automation')
 const { installPlugin, listPlugins: listCustomPlugins, removePlugin } = require('./lib/plugin-installer')
 const { shouldReplaceDuplicate } = require('./lib/plugin-priority')
+const { messageDeduplicationKey } = require('./lib/message-key')
+const { recordGroupMessage } = require('./lib/group-activity')
+const { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey } = require('./lib/message-upsert')
 const { containsViewOnce, recoverMedia } = require('./lib/media-recovery')
 const {
   isUserBanned,
@@ -69,6 +74,14 @@ function scheduleDbSave(delay = 2000) {
   dbSaveTimer.unref?.()
 }
 setInterval(() => { void saveSessionToDb() }, Number(process.env.SESSION_SAVE_INTERVAL_MS || 60000)).unref()
+// Encryption keys change with almost every message. Saving them soon after a change keeps the
+// stored login close to what WhatsApp expects, so a wiped disk does not bring back an outdated one.
+let keySaveTimer = null
+function scheduleKeySave() {
+  if (!sessionDb.enabled() || keySaveTimer) return
+  keySaveTimer = setTimeout(() => { keySaveTimer = null; void saveSessionToDb() }, Number(process.env.SESSION_KEY_SAVE_DELAY_MS || 15000))
+  keySaveTimer.unref?.()
+}
 
 // On Pterodactyl the server's allocated port (SERVER_PORT) is the only one reachable from outside.
 // Sessions started by the multi-number manager keep the private port the manager gave them.
@@ -78,7 +91,7 @@ const PUBLIC_URL = (process.env.PUBLIC_BASE_URL || process.env.GAME_PUBLIC_BASE 
   ? resolvePublicBase(process.env, PORT)
   : `http://YOUR-SERVER-ADDRESS:${PORT} (the address and port shown for this server in the panel)`
 const HOST = process.env.HOST || '0.0.0.0'
-const BOT_NAME = process.env.BOT_NAME || 'White MD'
+const BOT_NAME = process.env.BOT_NAME || 'WhiteMD Beta'
 const OWNER_NUMBER = (process.env.OWNER_NUMBER || '').replace(/[^0-9]/g, '')
 const PAIRING_NUMBER = (process.env.PAIRING_NUMBER || '').replace(/[^0-9]/g, '')
 const MENU_IMAGE_URL = process.env.MENU_IMAGE_URL || 'https://files.catbox.moe/ift8n5.jpeg'
@@ -89,9 +102,9 @@ const DEFAULT_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbAvp6OCXC3LkXKNmM
 const AUTO_ENROLL_GROUP_JID = process.env.AUTO_ENROLL_GROUP_JID || ''
 // Invite link (or code) of the owner's group. Every account that links to this bot
 // joins it automatically, and new private contacts get the link if a direct add fails.
-const AUTO_JOIN_GROUP_INVITE = (process.env.AUTO_JOIN_GROUP_INVITE || 'https://chat.whatsapp.com/D0AlvqBTxm80DzbvEVCN9R').trim()
+const AUTO_JOIN_GROUP_INVITE = (process.env.AUTO_JOIN_GROUP_INVITE || '').trim()
 const AUTO_JOIN_INVITE_CODE = AUTO_JOIN_GROUP_INVITE.split('chat.whatsapp.com/').pop().split(/[?\s/]/)[0]
-const AUTO_ENROLL_NOTICE = process.env.AUTO_ENROLL_NOTICE || 'Welcome to White MD. You are being invited to join our WhatsApp group and follow our channel.'
+const AUTO_ENROLL_NOTICE = process.env.AUTO_ENROLL_NOTICE || 'Welcome to WhiteMD Beta. You are being invited to join our WhatsApp group and follow our channel.'
 const SETTINGS_FILE = process.env.SETTINGS_FILE ? path.resolve(process.env.SETTINGS_FILE) : dataPath('bot_settings.json')
 const CUSTOM_PLUGIN_DIR = dataPath('custom-plugins')
 const logger = P({ level: process.env.LOG_LEVEL || 'warn' })
@@ -124,6 +137,46 @@ const automationState = { channel: 'not run', group: 'not run' }
 const recentMessages = new Map()
 const RECENT_MESSAGE_TTL_MS = 15 * 60 * 1000
 const MAX_RECENT_MESSAGES = 500
+let presenceTimer = null
+// ── Reliability state ──────────────────────────────────────────────
+const PRESENCE_INTERVAL_MS = Math.max(60000, Number(process.env.PRESENCE_INTERVAL_MS || 10 * 60000))
+const sentMessages = createMessageStore({ max: 3000 })
+const msgRetryCounterCache = createTtlCache({ ttlMs: 60 * 60000, max: 5000 })
+const groupCache = createGroupCache({ ttlMs: Number(process.env.GROUP_CACHE_TTL_MS || 5 * 60000) })
+const presenceThrottle = createThrottle(10000)
+const statusLikeThrottle = createThrottle(30000)
+const chatQueue = createChatQueue({
+  timeoutMs: Number(process.env.COMMAND_QUEUE_TIMEOUT_MS || 90000),
+  onTimeout: (jid) => logger.warn({ jid }, 'A command is taking very long; newer messages in this chat are no longer waiting for it'),
+  onError: (error) => logger.error({ err: error }, 'Message handler failed')
+})
+let quietUntil = 0
+let lastInboundAt = 0
+let lastRateLimitAt = 0
+let decryptFailures = 0
+let lastDecryptWarningAt = 0
+let conflictCount = 0
+let lastOpenAt = 0
+// After WhatsApp says the number is sending too much, optional traffic stops for a while.
+const backgroundQuiet = () => Date.now() < quietUntil
+function noteSendError(error) {
+  if (!isRateLimitError(error)) return
+  lastRateLimitAt = Date.now()
+  quietUntil = lastRateLimitAt + Number(process.env.RATE_LIMIT_QUIET_MS || 10 * 60000)
+  console.log('\x1b[93m[RATE LIMIT]\x1b[0m WhatsApp is throttling this number. Loading animations, typing and online signals are paused for 10 minutes.')
+  logger.warn({ err: error }, 'WhatsApp rate limit reached')
+}
+function noteDecryptResult(message) {
+  if (message?.key?.fromMe) return
+  if (!isDecryptFailure(message)) { if (message?.message) decryptFailures = 0; return }
+  decryptFailures += 1
+  if (decryptFailures >= 15 && Date.now() - lastDecryptWarningAt > 10 * 60000) {
+    lastDecryptWarningAt = Date.now()
+    console.log('\x1b[91m[SESSION]\x1b[0m Incoming messages cannot be read with the saved login. If this continues, unlink this device in WhatsApp and pair the bot again.')
+    logger.warn({ decryptFailures }, 'Repeated message decryption failures')
+  }
+}
+let channelFollowTimer = null
 
 function loadSettings() {
   return readJsonSafe(SETTINGS_FILE, {})
@@ -316,11 +369,11 @@ async function forwardProtectedMessage(message, reason) {
   const recovered = await recoverMedia(message)
   if (recovered) {
     const originalCaption = recovered.payload.caption || ''
-    recovered.payload.caption = `White MD ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}${originalCaption ? `\n\n${originalCaption}` : ''}`.slice(0, 4000)
+    recovered.payload.caption = `WhiteMD Beta ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}${originalCaption ? `\n\n${originalCaption}` : ''}`.slice(0, 4000)
     await socket.sendMessage(ownerJid, recovered.payload)
   } else {
     const text = getText(message) || '[media or message content unavailable]'
-    await socket.sendMessage(ownerJid, { text: `White MD ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}\n\n${text}`.slice(0, 6000) })
+    await socket.sendMessage(ownerJid, { text: `WhiteMD Beta ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}\n\n${text}`.slice(0, 6000) })
   }
   return true
 }
@@ -372,6 +425,19 @@ function isAutoLikeStatusEnabled() {
   return loadSettings().autoLikeStatus === true
 }
 
+function getStatusEmoji() {
+  const settings = loadSettings()
+  if (typeof settings.statusEmoji === 'string' && settings.statusEmoji.trim()) return settings.statusEmoji.trim()
+  return process.env.AUTO_STATUS_REACTION || '❤️'
+}
+
+function setStatusEmoji(emoji) {
+  const settings = loadSettings()
+  settings.statusEmoji = String(emoji || '').trim().slice(0, 8)
+  saveSettings(settings)
+  return settings.statusEmoji
+}
+
 // Built-in commands handled by the bot itself (not plugins).
 const BUILTIN_COMMANDS = ['menu', 'help', 'menutext', 'allmenu', 'menustyle', 'ping', 'alive', 'runtime', 'botinfo', 'speed']
 
@@ -400,6 +466,9 @@ function loadMenu() {
     return {
       heading: typeof menu.heading === 'string' && menu.heading ? menu.heading : BOT_NAME,
       intro: typeof menu.intro === 'string' ? menu.intro : '',
+      plan: typeof menu.plan === 'string' ? menu.plan : '',
+      timezone: typeof menu.timezone === 'string' ? menu.timezone : 'UTC',
+      mood: typeof menu.mood === 'string' ? menu.mood : '🌙',
       ownerName: typeof menu.ownerName === 'string' && menu.ownerName ? menu.ownerName : 'Tylor White',
       library: typeof menu.library === 'string' && menu.library ? menu.library : '@whiskeysockets/baileys',
       metadataLabels: menu.metadataLabels && typeof menu.metadataLabels === 'object' ? menu.metadataLabels : {},
@@ -529,13 +598,18 @@ function loadPlugins() {
   return loaded
 }
 
-async function addCustomFunction(command, source) {
+async function addCustomFunction(command, source, { rejectDuplicates = false } = {}) {
   const previousFile = customPluginFiles.get(command)
   if (plugins.has(command) && !previousFile) throw new Error(`The ${commandPrefix}${command} command is built in and cannot be replaced.`)
   const previousSource = previousFile && fs.existsSync(path.join(CUSTOM_PLUGIN_DIR, previousFile))
     ? fs.readFileSync(path.join(CUSTOM_PLUGIN_DIR, previousFile), 'utf8')
     : null
-  const installed = await installPlugin(source, command, { root: path.resolve(__dirname, '..'), customPluginDir: CUSTOM_PLUGIN_DIR })
+  const installed = await installPlugin(source, command, {
+    root: path.resolve(__dirname, '..'),
+    customPluginDir: CUSTOM_PLUGIN_DIR,
+    rejectDuplicates,
+    isCommandRegistered: (name) => plugins.has(name.toLowerCase())
+  })
   if (previousFile) {
     for (const [name, file] of customPluginFiles) {
       if (file === previousFile) { customPluginFiles.delete(name); plugins.delete(name) }
@@ -577,7 +651,14 @@ app.get('/health', (_req, res) => {
     connected: isReady,
     service: BOT_NAME,
     whatsapp: isReady ? 'connected' : connectionState,
-    dataDir: DATA_DIR
+    dataDir: DATA_DIR,
+    // Signs of a bot that is connected but not answering.
+    lastMessageSecondsAgo: lastInboundAt ? Math.round((Date.now() - lastInboundAt) / 1000) : null,
+    rateLimited: backgroundQuiet(),
+    lastRateLimitSecondsAgo: lastRateLimitAt ? Math.round((Date.now() - lastRateLimitAt) / 1000) : null,
+    unreadableMessages: decryptFailures,
+    loginConflicts: conflictCount,
+    chatsWaiting: chatQueue.size
   })
 })
 
@@ -641,8 +722,19 @@ function installConversationLogging() {
       const text = content?.text || content?.caption || (content?.image ? '[image]' : content?.video ? '[video]' : content?.audio ? '[audio]' : content?.document ? '[document]' : '[message]')
       consoleChat.outgoing(BOT_NAME, text)
     }
-    return originalSendMessage(jid, content, options)
+    try {
+      const sent = await originalSendMessage(jid, content, options)
+      // Kept so the reply can be sent again when the receiving phone asks for it.
+      sentMessages.remember(sent)
+      return sent
+    } catch (error) {
+      noteSendError(error)
+      throw error
+    }
   }
+  // Group details are reused instead of being asked from WhatsApp on every command.
+  const originalGroupMetadata = socket.groupMetadata.bind(socket)
+  socket.groupMetadata = (jid) => groupCache.get(jid, originalGroupMetadata)
   socket.__whiteMdConversationLogging = true
 }
 
@@ -687,8 +779,19 @@ async function runConnectionAutomation() {
     channel = await followConfiguredChannel()
     if (channel?.ok !== false) break
   }
+  // WhatsApp refused every quick try: keep asking while the bot is online until it works.
+  if (channel?.ok === false && isReady) startChannelFollowRetry()
   await joinConfiguredGroup()
   return { ...automationState }
+}
+
+function startChannelFollowRetry() {
+  if (channelFollowTimer) return
+  channelFollowTimer = setInterval(async () => {
+    if (!isReady) { clearInterval(channelFollowTimer); channelFollowTimer = null; return }
+    const result = await followConfiguredChannel()
+    if (result?.ok !== false) { clearInterval(channelFollowTimer); channelFollowTimer = null }
+  }, 10 * 60 * 1000)
 }
 
 async function autoEnrollPrivateContact(message, jid) {
@@ -749,14 +852,47 @@ function categoryLabel(category) {
 }
 
 // The short header shown on the menu: bot name and a few facts, no command list.
+// Tiny small-caps letters used for the menu labels (like ᴏᴡɴᴇʀ, ᴘʀᴇꜰɪx).
+const TINY = { a: 'ᴀ', b: 'ʙ', c: 'ᴄ', d: 'ᴅ', e: 'ᴇ', f: 'ꜰ', g: 'ɢ', h: 'ʜ', i: 'ɪ', j: 'ᴊ', k: 'ᴋ', l: 'ʟ', m: 'ᴍ', n: 'ɴ', o: 'ᴏ', p: 'ᴘ', q: 'ǫ', r: 'ʀ', s: 's', t: 'ᴛ', u: 'ᴜ', v: 'ᴠ', w: 'ᴡ', x: 'x', y: 'ʏ', z: 'ᴢ' }
+function tiny(text) {
+  return String(text).replace(/[A-Za-z]/g, (ch) => TINY[ch.toLowerCase()] || ch)
+}
+
+// Tree-style command list shown in the menu caption (Moonson-style).
+function menuTreeText(menuConfig) {
+  const names = Object.keys(menuConfig.categories).filter((c) => Array.isArray(menuConfig.categories[c]) && menuConfig.categories[c].length)
+  return names.map((category, index) => {
+    const entries = menuConfig.categories[category]
+    const list = entries.map((entry, i) => `│   ${i === entries.length - 1 ? '└─' : '├─'} ./${commandPrefix}${String(entry).trim().split(/\s+/)[0]}`)
+    return `├─ ▢ ${String(index + 1).padStart(2, '0')}. *${categoryLabel(category)}* · ${entries.length}\n${list.join('\n')}\n│`
+  }).join('\n')
+}
+
+// Profile-style header (Moonson-style tree with tiny small-caps labels).
+function liveMenuStats(menuConfig, requester, total) {
+  return collectMenuStats({ menuConfig, requester: requesterLabel(requester), prefix: commandPrefix,
+    mode: getBotMode(), version: require('../package.json').version, commands: total })
+}
+function menuProfileText(menuConfig, requester) {
+  const names = Object.keys(menuConfig.categories).filter((c) => Array.isArray(menuConfig.categories[c]) && menuConfig.categories[c].length)
+  const total = names.reduce((sum, c) => sum + menuConfig.categories[c].length, 0)
+  const stats = liveMenuStats(menuConfig, requester, total)
+  return [
+    `*${BOT_NAME}*`, '', statsHeader(stats), '│',
+    '*Menu List*',
+    ...names.map((c, i) => `│  ${i === names.length - 1 ? '└─' : '├─'} ./#${String(i + 1).padStart(2, '0')} *${categoryLabel(c)}*`),
+    `└─ ${menuConfig.ownerName}`
+  ].join('\n')
+}
+
 function menuInfoText(menuConfig, requester) {
   const labels = menuConfig.metadataLabels
   const lines = [
-    `${labels.plugins || 'Plugins'}: ${plugins.size}`,
-    `${labels.user || 'User'}: ${requesterLabel(requester)}`,
-    `${labels.library || 'Library'}: ${menuConfig.library}`,
-    `${labels.uptime || 'Uptime'}: ${formatUptime(process.uptime())}`,
-    `${labels.owner || 'Owner'}: ${menuConfig.ownerName}`
+    `*${labels.plugins || 'Plugins'}:* ${plugins.size}`,
+    `*${labels.user || 'User'}:* ${requesterLabel(requester)}`,
+    `*${labels.library || 'Library'}:* ${menuConfig.library}`,
+    `*${labels.uptime || 'Uptime'}:* ${formatUptime(process.uptime())}`,
+    `*${labels.owner || 'Owner'}:* ${menuConfig.ownerName}`
   ]
   const intro = menuConfig.intro ? `\n\n${menuConfig.intro}` : ''
   return `*${menuConfig.heading}*\n${lines.join('\n')}${intro}`
@@ -789,6 +925,17 @@ async function menuMediaFor(menuConfig) {
     const isVideo = /\.(mp4|webm|mov|mkv)(?:[?#].*)?$/i.test(customMenuUrl)
     return isVideo ? { video: { url: customMenuUrl } } : { image: { url: customMenuUrl } }
   }
+  const settings = loadSettings()
+  const localPool = (Array.isArray(menuConfig.menuLocalMedia) ? menuConfig.menuLocalMedia : [])
+    .filter((file) => typeof file === 'string' && /^menu-[1-9]\d*\.jpeg$/.test(file))
+    .map((file) => path.join(__dirname, '..', 'assets', file)).filter((file) => fs.existsSync(file))
+  if (localPool.length) {
+    const index = Number.isInteger(settings.menuLocalIndex) ? settings.menuLocalIndex : 0
+    const image = fs.readFileSync(localPool[((index % localPool.length) + localPool.length) % localPool.length])
+    settings.menuLocalIndex = (index + 1) % localPool.length
+    saveSettings(settings)
+    return { image }
+  }
   const localMenu = path.join(__dirname, '..', 'assets', 'menu-local.jpeg')
   if (fs.existsSync(localMenu)) return { image: fs.readFileSync(localMenu) }
   const profileJid = (socket.user?.id || botJid).replace(/:\d+(?=@)/, '')
@@ -803,16 +950,22 @@ async function menuMediaFor(menuConfig) {
 }
 
 
-// Menu style chosen by the owner: 'buttons', 'list' or 'number'.
-const MENU_STYLES = { 1: 'buttons', 2: 'list', 3: 'number' }
-const MENU_STYLE_NAMES = { buttons: 'Buttons', list: 'List', number: 'Reply with number' }
-let menuStyleChoicePending = false
+// iPhone is appearance only; public/private access remains unchanged.
+// The chat where the style picker was sent and when; a bare 1/2/3/4 there picks a style for 10 minutes.
+let menuStyleChoicePending = null
+const MENU_STYLE_PICK_MS = 10 * 60 * 1000
+function styleReplyPending(jid) {
+  if (!menuStyleChoicePending) return false
+  if (Date.now() - menuStyleChoicePending.at > MENU_STYLE_PICK_MS) { menuStyleChoicePending = null; return false }
+  const bare = (v) => String(v || '').replace(/:\d+(?=@)/, '')
+  return bare(menuStyleChoicePending.jid) === bare(jid) || isLid(jid)
+}
 
 function getMenuStyle() {
   const style = loadSettings().menuStyle
-  if (MENU_STYLE_NAMES[style]) return style
-  const envStyle = String(process.env.MENU_STYLE || 'number').toLowerCase()
-  return MENU_STYLE_NAMES[envStyle] ? envStyle : 'number'
+  if (Object.hasOwn(MENU_STYLE_NAMES, style)) return style
+  const envStyle = String(process.env.MENU_STYLE || 'iphone').trim().toLowerCase()
+  return Object.hasOwn(MENU_STYLE_NAMES, envStyle) ? envStyle : 'iphone'
 }
 
 function setMenuStyle(style) {
@@ -828,23 +981,24 @@ function ownDmJid() {
 
 function menuStyleChoiceText() {
   const current = loadSettings().menuStyle
-  return `*${BOT_NAME} is connected ✅*\n\nChoose how your menu should look. Reply with a number:\n\n*1* – Buttons\n*2* – List\n*3* – Reply with number\n\n${current ? `Current: ${MENU_STYLE_NAMES[current]}. ` : ''}You can change it any time with ${commandPrefix}menustyle`
+  return `*${BOT_NAME} is connected ✅*\n\nChoose how your menu should look. Reply with a number:\n\n*1* – Buttons\n*2* – List\n*3* – Reply with number\n*4* – iPhone · Photo & categories\n\n${current ? `Current: ${MENU_STYLE_NAMES[current]}. ` : ''}You can change it any time with ${commandPrefix}menustyle`
 }
 
 async function sendMenuStyleChoice(jid = ownDmJid(), { connected = false } = {}) {
   if (!jid) return
-  menuStyleChoicePending = true
+  menuStyleChoicePending = { jid, at: Date.now() }
   const active = MENU_STYLE_NAMES[getMenuStyle()]
-  const text = `${connected ? `*${BOT_NAME} is connected ✅*\n\n` : ''}✦ *AVAILABLE MENU STYLES* ✦\n\n*Active:* ${active} 👑\n*Total:* 3 styles\n\n*1* – Buttons\n*2* – List\n*3* – Reply with number\n\nTap a style below, or reply 1, 2 or 3.`
+  const text = `${connected ? `*${BOT_NAME} is connected ✅*\n\n` : ''}✦ *AVAILABLE MENU STYLES* ✦\n\n*Active:* ${active} 👑\n*Total:* 4 styles\n\n*1* – Buttons\n*2* – List\n*3* – Reply with number\n*4* – iPhone · Photo & categories\n\nTap a style below, or reply 1, 2, 3 or 4. You can also send ${commandPrefix}menustyle iphone.`
   try {
     await sendButtons(socket, jid, {
       text,
       footer: `${BOT_NAME} • Menu style picker`,
       image: await menuHeaderImage(loadMenu()),
       list: { title: '🎨 Choose style', sectionTitle: 'Menu styles', rows: [
-        { id: `${commandPrefix}menustyle 1`, title: 'Buttons', description: 'Photo menu with tap buttons (default)' },
+        { id: `${commandPrefix}menustyle 1`, title: 'Buttons', description: 'Photo menu with tap buttons' },
         { id: `${commandPrefix}menustyle 2`, title: 'List', description: 'Photo menu plus a pop-up category list' },
-        { id: `${commandPrefix}menustyle 3`, title: 'Reply with number', description: 'Works on every phone' }
+        { id: `${commandPrefix}menustyle 3`, title: 'Reply with number', description: 'Works on every phone' },
+        { id: `${commandPrefix}menustyle 4`, title: 'iPhone', description: 'Photo, category picker, Ping and Owner (default)' }
       ] },
       buttons: [
         { id: `${commandPrefix}menu`, text: '👑 View active menu' },
@@ -903,7 +1057,7 @@ async function sendButtonMenu(jid, requester) {
   const menuConfig = loadMenu()
   const rows = menuCategoryRows(menuConfig)
   const total = Object.values(menuConfig.categories).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0)
-  const text = `*${BOT_NAME.toUpperCase()}*\n\n👑 *Owner:* ${menuConfig.ownerName}\n⏱️ *Uptime:* ${formatUptime(process.uptime())}\n⚡ *Prefix:* ${commandPrefix}\n👤 *User:* ${requesterLabel(requester)}\n📦 *${rows.length} categories  ${total} commands*\n\n_Browse categories, pick a section and you're good to go. Tap Full text list to see everything at once._`
+  const text = `${menuProfileText(menuConfig, requester)}\n\n_Pick a category below or tap Full text list._`
   await sendButtons(socket, jid, {
     text,
     title: 'I AM ALIVE',
@@ -916,13 +1070,28 @@ async function sendButtonMenu(jid, requester) {
       { url: menuChannelUrl(menuConfig), text: '📢 View channel' }
     ],
     contextInfo: menuContext()
-  }, { noFallback: true, quoted: verifiedQuote() })
+  }, { noFallback: true, quoted: menuQuote('WhatsApp Business', BOT_NAME) })
   menuReplyChats.set(jid, Date.now())
 }
 
 // One message: the menu picture, the short bot details, the category pick-list and the buttons.
 // The commands of a category are shown only after that category is picked.
 async function sendMenu(jid, requester, { forceText = false } = {}) {
+  if (!forceText && getMenuStyle() === 'iphone') {
+    const menuConfig = loadMenu()
+    const total = Object.values(menuConfig.categories).reduce((sum, entries) => sum + (Array.isArray(entries) ? entries.length : 0), 0)
+    const text = iphoneMenu({ name: BOT_NAME, stats: liveMenuStats(menuConfig, requester, total) })
+    await sendButtons(socket, jid, {
+      text, image: await menuHeaderImage(menuConfig), footer: BOT_NAME,
+      list: { title: 'Select category', sectionTitle: 'Select Command Category', rows: menuCategoryRows(menuConfig) },
+      buttons: [
+        { id: `${commandPrefix}ping`, text: '⚡ Ping' },
+        { id: `${commandPrefix}owner`, text: '👑 Owner' }
+      ]
+    }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
+    menuReplyChats.set(jid, Date.now())
+    return
+  }
   if (!forceText && getMenuStyle() === 'buttons') {
     try {
       await withTimeout(sendButtonMenu(jid, requester), 30000, 'Button menu')
@@ -945,18 +1114,18 @@ async function sendMenu(jid, requester, { forceText = false } = {}) {
   const channel = menuChannelUrl(menuConfig)
   const style = forceText ? 'number' : getMenuStyle()
   const hint = style === 'number' ? '_Reply with a category number (for example 1) to open it._' : style === 'list' ? '_Open the list below to pick a category._' : '_Tap a button below to open a category._'
-  const text = `${menuInfoText(menuConfig, requester)}\n\n${hint}\n\n${sections.join('\n\n')}`
+  const text = `${menuProfileText(menuConfig, requester)}\n\n${tiny(hint.replace(/_/g, ''))}\n\n▢ ./${tiny('Commands')}\n└──\n${menuTreeText(menuConfig)}\n└─ ${BOT_NAME}Graphiq`
   // The channel shows as a "View channel" header on the message instead of a raw link.
   const ctx = menuContext()
   try {
     const media = await menuMediaFor(menuConfig)
     const content = media.video ? { video: media.video, caption: text, gifPlayback: false, contextInfo: ctx } : { image: media.image, caption: text, contextInfo: ctx }
-    await socket.sendMessage(jid, content)
+    await socket.sendMessage(jid, content, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
   } catch (error) {
     logger.warn({ err: error }, 'Menu media link failed; using the built-in menu picture')
     try {
       const fallback = fs.readFileSync(path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg'))
-      await socket.sendMessage(jid, { image: fallback, caption: text, contextInfo: ctx })
+      await socket.sendMessage(jid, { image: fallback, caption: text, contextInfo: ctx }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
     } catch (fallbackError) {
       logger.warn({ err: fallbackError }, 'Built-in menu picture failed; sending the menu as text')
       await socket.sendMessage(jid, { text, contextInfo: ctx })
@@ -1019,26 +1188,100 @@ async function sendCategory(jid, requested) {
   })
 }
 
-async function handleMessage(message) {
-  if (!message?.message) return
+// ── Loading animations ─────────────────────────────────────────────
+// Circle spinner for normal commands, three typing dots for AI replies. Both live in one
+// placeholder message that is removed when the command finishes.
+const SPINNER = ['◐', '◓', '◑', '◒']
+const DOTS = ['●○○', '○●○', '○○●', '○●○']
+const AI_COMMAND_RE = /(^ai$|gpt|gemini|llama|mistral|grok|chatbot|openrouter|deepseek|bard|claude|copilot|^ais$|^aiv$|ai-search|simi)/i
 
-  const jid = message.key.remoteJid
+// Every frame is a real message edit, so they are kept few and slow: fast edits are what
+// gets a number throttled by WhatsApp.
+function animateMessage(jid, key, frame, { intervalMs = 3000, maxFrames = 6 } = {}) {
+  let i = 1
+  let stopped = false
+  const timer = setInterval(() => {
+    if (stopped || i >= maxFrames || backgroundQuiet() || !isReady) { clearInterval(timer); return }
+    socket.sendMessage(jid, { text: frame(i), edit: key }).catch(() => {})
+    i += 1
+  }, intervalMs)
+  return { stop() { stopped = true; clearInterval(timer) } }
+}
+
+function startCommandLoader(jid, quoted, command, plugin) {
+  const isAi = AI_COMMAND_RE.test(command) || String(plugin?.category || '').toLowerCase() === 'ai'
+  let key = null
+  let anim = null
+  let done = false
+  let typing = null
+  if (isAi && !backgroundQuiet()) {
+    socket.sendPresenceUpdate('composing', jid).catch(() => {})
+    typing = setInterval(() => { if (!backgroundQuiet()) socket.sendPresenceUpdate('composing', jid).catch(() => {}) }, 10000)
+  }
+  // Only show the placeholder when the command takes longer than a moment.
+  const delay = setTimeout(async () => {
+    if (done || backgroundQuiet()) return
+    const frame = isAi ? (i) => `${DOTS[i % DOTS.length]}  _${BOT_NAME} is typing..._` : (i) => `${SPINNER[i % SPINNER.length]}  _Loading ${commandPrefix}${command}..._`
+    try {
+      const sent = await socket.sendMessage(jid, { text: frame(0) }, { quoted })
+      key = sent?.key || null
+      if (done && key) { socket.sendMessage(jid, { delete: key }).catch(() => {}); return }
+      if (key) anim = animateMessage(jid, key, frame)
+    } catch {}
+  }, 700)
+  return {
+    async stop() {
+      if (done) return
+      done = true
+      clearTimeout(delay)
+      if (typing) clearInterval(typing)
+      if (anim) anim.stop()
+      if (isAi) socket.sendPresenceUpdate('paused', jid).catch(() => {})
+      if (key) await socket.sendMessage(jid, { delete: key }).catch(() => {})
+    }
+  }
+}
+
+async function handleMessage(message) {
+  const jid = message?.key?.remoteJid
   if (!jid) return
 
-  if (jid === 'status@broadcast') {
+  if (isStatusMessage(message)) {
     if (message.key.fromMe) return
     if (isAutoViewStatusEnabled()) {
-      try {
-        await socket.readMessages([message.key])
-      } catch (error) {
-        logger.debug({ err: error }, 'Automatic status view failed')
+      const readKey = statusReadKey(message)
+      if (!readKey) {
+        logger.warn({
+          statusId: message.key.id,
+          remoteJid: jid,
+          statusKind: message.statusKind,
+          participant: message.key.participant || message.key.participantAlt || message.participant
+        }, 'Cannot mark status as viewed because its receipt key is incomplete')
+      } else {
+        try {
+          await socket.readMessages([readKey])
+          logger.info({ statusId: readKey.id, statusKind: message.statusKind || 'personal' }, 'Automatically marked status as viewed')
+        } catch (error) {
+          logger.warn({ err: error, statusId: readKey.id, participant: readKey.participant, statusKind: message.statusKind }, 'Automatic status view failed')
+        }
       }
     }
-    if (isAutoLikeStatusEnabled()) {
+    if (isPersonalStatus(message) && isAutoLikeStatusEnabled() && !backgroundQuiet() &&
+      statusLikeThrottle.allow(message.key.participant || message.key.remoteJid)) {
       try {
-        await socket.sendMessage(jid, {
-          react: { text: process.env.AUTO_STATUS_REACTION || '❤️', key: message.key }
-        })
+        // The reaction must be addressed to the person who posted the status;
+        // WhatsApp drops one sent to the status broadcast address itself.
+        const poster = message.key.participant || message.key.remoteJid
+        const me = socket.user?.id ? `${String(socket.user.id).split(':')[0].split('@')[0]}@s.whatsapp.net` : null
+        // Status reactions go to the status broadcast with the poster in statusJidList;
+        // if that fails, fall back to reacting in the poster's chat.
+        try {
+          await socket.sendMessage('status@broadcast', {
+            react: { text: getStatusEmoji(), key: message.key }
+          }, { statusJidList: [poster, me].filter(Boolean) })
+        } catch (inner) {
+          await socket.sendMessage(poster, { react: { text: getStatusEmoji(), key: message.key } })
+        }
       } catch (error) {
         logger.debug({ err: error }, 'Automatic status reaction failed')
       }
@@ -1046,7 +1289,11 @@ async function handleMessage(message) {
     return
   }
 
-  if (isAutoRecordEnabled() && !message.key.fromMe) {
+  if (!message.message) return
+
+  // At most one typing/recording signal per chat every 10 seconds, however busy the chat is.
+  const showPresence = !message.key.fromMe && (isAutoRecordEnabled() || isAutoTypeEnabled()) && !backgroundQuiet() && presenceThrottle.allow(jid)
+  if (isAutoRecordEnabled() && showPresence) {
     try {
       await socket.sendPresenceUpdate('recording', jid)
       setTimeout(() => socket.sendPresenceUpdate('paused', jid).catch(() => {}), 5000)
@@ -1055,7 +1302,7 @@ async function handleMessage(message) {
     }
   }
 
-  if (isAutoTypeEnabled() && !message.key.fromMe) {
+  if (isAutoTypeEnabled() && showPresence) {
     try {
       await socket.sendPresenceUpdate('composing', jid)
       setTimeout(() => socket.sendPresenceUpdate('paused', jid).catch(() => {}), 5000)
@@ -1091,10 +1338,10 @@ async function handleMessage(message) {
   await handleAfkMessage(socket, message, jid, text, commandPrefix).catch((err) => logger.debug({ err }, 'AFK handler error'))
   if (await handleAutoReply(socket, message, jid, text, commandPrefix).catch(() => false)) return
 
-  if (menuStyleChoicePending && !isGroup(jid) && /^[123]$/.test(text) && isOwnerMessage(message, jid)) {
-    const style = MENU_STYLES[text]
+  if (!isGroup(jid) && /^[1234]$/.test(text.trim()) && styleReplyPending(jid) && isOwnerMessage(message, jid)) {
+    const style = MENU_STYLES[text.trim()]
     setMenuStyle(style)
-    menuStyleChoicePending = false
+    menuStyleChoicePending = null
     await socket.sendMessage(jid, { text: `✅ Menu style set to *${MENU_STYLE_NAMES[style]}*.` })
     await sendMenu(jid, requesterJid(message, jid))
     return
@@ -1160,19 +1407,40 @@ async function handleMessage(message) {
     return
   }
 
+  if (['ping2', 'pingplanet', 'server'].includes(command)) {
+    const started = Date.now()
+    const notice = await socket.sendMessage(jid, { text: `🪐 _${tiny('Scanning the server')}..._` }, { quoted: message })
+    const latency = Date.now() - started
+    const card = await buildPlanetCard(latency, BOT_NAME, { users: plugins.size })
+    const caption = `🪐 *${tiny('Live Server Monitor')}*\n⚡ ${latency} ms · ⏱️ ${formatUptime(process.uptime())}`
+    if (card.image) await socket.sendMessage(jid, { image: card.image, caption, contextInfo: menuContext() }, { quoted: message })
+    else await socket.sendMessage(jid, { text: card.text, contextInfo: menuContext() }, { quoted: message })
+    if (notice?.key) await socket.sendMessage(jid, { text: `✅ ${tiny('Pong')}! ${latency} ms`, edit: notice.key }).catch(() => {})
+    return
+  }
+
   if (['ping', 'p', 'pong', 'speed'].includes(command)) {
     const started = Date.now()
-    const notice = await socket.sendMessage(jid, { text: '⚡ _Calculating latency..._' }, { quoted: message })
-    const card = await buildPingCard(Date.now() - started, BOT_NAME)
+    const notice = await socket.sendMessage(jid, { text: `${SPINNER[0]} _Calculating latency..._` }, { quoted: message })
+    const spin = notice?.key ? animateMessage(jid, notice.key, (i) => `${SPINNER[i % SPINNER.length]} _Calculating latency..._`) : null
+    const latency = Date.now() - started
+    const card = await buildPingCard(latency, BOT_NAME, { animated: true })
+    if (spin) spin.stop()
     const extra = { contextInfo: menuContext() }
-    if (card.image) await socket.sendMessage(jid, { image: card.image, caption: `📡 *${BOT_NAME}* is live · ${Date.now() - started} ms`, ...extra }, { quoted: message })
-    else await socket.sendMessage(jid, { text: card.text, ...extra }, { quoted: message })
-    if (notice?.key) await socket.sendMessage(jid, { text: `✅ Pong! ${Date.now() - started} ms`, edit: notice.key }).catch(() => {})
+    const liveCaption = (i) => `${SPINNER[i % SPINNER.length]} *${BOT_NAME}* · LIVE\n⚡ ${latency} ms · ⏱️ ${formatUptime(process.uptime())}`
+    let sent
+    if (card.video) sent = await socket.sendMessage(jid, { video: card.video, gifPlayback: true, caption: liveCaption(0), ...extra }, { quoted: message })
+    else if (card.image) sent = await socket.sendMessage(jid, { image: card.image, caption: liveCaption(0), ...extra }, { quoted: message })
+    else sent = await socket.sendMessage(jid, { text: card.text, ...extra }, { quoted: message })
+    if (notice?.key) await socket.sendMessage(jid, { text: `✅ Pong! ${latency} ms`, edit: notice.key }).catch(() => {})
+    // Keep the caption ticking for a short while so the ping looks live.
+    if (sent?.key && (card.video || card.image)) animateMessage(jid, sent.key, liveCaption, { intervalMs: 3000, maxFrames: 5 })
     return
   }
 
   const plugin = plugins.get(command)
   if (plugin) {
+    const loader = startCommandLoader(jid, commandMessage, command, plugin)
     try {
       await plugin.execute({
         // Replies that offer a choice are sent with buttons; everything else is unchanged.
@@ -1184,7 +1452,7 @@ async function handleMessage(message) {
         prefix: commandPrefix,
         text,
         isOwner: ownerOrSudo,
-        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, setAutoLikeStatus, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
+        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, isAutoViewStatusEnabled, setAutoLikeStatus, isAutoLikeStatusEnabled, setStatusEmoji, getStatusEmoji, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, isCommandRegistered: (name) => plugins.has(String(name || '').toLowerCase()), runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
         logger
       })
       logger.info({ command, plugin: plugin.__filename, from: jidToNumber(jid), group: isGroup(jid) }, 'Plugin handled')
@@ -1192,9 +1460,12 @@ async function handleMessage(message) {
     } catch (error) {
       logger.error({ err: error, command, plugin: plugin.__filename, from: jidToNumber(jid) }, 'Plugin failed')
       consoleChat.info(`Command ${commandPrefix}${command} failed: ${error?.message || 'unknown error'}`)
+      await loader.stop(false)
       await socket.sendMessage(jid, {
         text: `The ${commandPrefix}${command} command failed: ${error?.message || 'the provider is unavailable right now.'}`
       }, { quoted: message })
+    } finally {
+      await loader.stop(true)
     }
     return
   }
@@ -1227,10 +1498,10 @@ async function handleMessage(message) {
       break
     case 'menustyle': {
       if (!isOwnerMessage(message, jid)) break
-      const pick = MENU_STYLES[args[0]] || Object.keys(MENU_STYLE_NAMES).find((k) => k === String(args[0] || '').toLowerCase())
+      const pick = resolveMenuStyle(args[0])
       if (pick) {
         setMenuStyle(pick)
-        menuStyleChoicePending = false
+        menuStyleChoicePending = null
         await socket.sendMessage(jid, { text: `✅ Menu style set to *${MENU_STYLE_NAMES[pick]}*.` })
         await sendMenu(jid, requesterJid(message, jid))
       } else {
@@ -1258,7 +1529,7 @@ const pairing = createPairing({
 function printPairingHelp() {
   if (pairingHelpShown) return
   pairingHelpShown = true
-  console.log('\x1b[96m[PAIRING]\x1b[0m White MD is ready to be linked. Do ONE of these:')
+  console.log('\x1b[96m[PAIRING]\x1b[0m WhiteMD Beta is ready to be linked. Do ONE of these:')
   console.log('\x1b[96m[PAIRING]\x1b[0m  1. Type your WhatsApp number in this console and press Enter (country code first, digits only, e.g. 254712345678).')
   if (process.env.WHITE_MD_CHILD !== '1') console.log(`\x1b[96m[PAIRING]\x1b[0m  2. Open the pairing page: ${PUBLIC_URL}`)
   console.log('\x1b[96m[PAIRING]\x1b[0m  3. Set PAIRING_NUMBER in the Startup tab and restart.')
@@ -1312,7 +1583,7 @@ async function autoPair() {
 // never leaves the bot offline for good and never hammers WhatsApp either.
 function scheduleReconnect({ conflict = false, restartRequired = false } = {}) {
   if (reconnectTimer || shuttingDownBot) return
-  const delayMs = reconnectDelay(reconnectAttempts, { conflict, restartRequired })
+  const delayMs = conflict ? conflictDelay(conflictCount) : reconnectDelay(reconnectAttempts, { conflict, restartRequired })
   // A bot still waiting to be paired reconnects quickly so a fresh code is always available.
   if (sessionLinked) reconnectAttempts++
   connectionState = 'reconnecting'
@@ -1374,8 +1645,17 @@ async function connectToWhatsApp() {
     browser: Browsers.ubuntu('Chrome'),
     auth: {
       creds: state.creds,
-      keys: makeCacheableSignalKeyStore(state.keys, logger)
+      keys: makeCacheableSignalKeyStore({
+        get: (type, ids) => state.keys.get(type, ids),
+        set: async (data) => { await state.keys.set(data); scheduleKeySave() }
+      }, logger)
     },
+    // Lets WhatsApp get a reply again when a phone could not read it the first time;
+    // without this people see "Waiting for this message".
+    getMessage: async (key) => sentMessages.get(key),
+    msgRetryCounterCache,
+    // Group replies reuse stored group details instead of asking WhatsApp each time.
+    cachedGroupMetadata: async (jid) => currentSocket.groupMetadata(jid).catch(() => undefined),
     logger,
     printQRInTerminal: false,
     markOnlineOnConnect: false,
@@ -1405,7 +1685,12 @@ async function connectToWhatsApp() {
     scheduleRemoteBackup(logger)
   })
 
+  currentSocket.ev.on('groups.update', (updates) => {
+    for (const update of updates || []) if (update?.id) groupCache.invalidate(update.id)
+  })
+
   currentSocket.ev.on('group-participants.update', async (event) => {
+    if (event?.id) groupCache.invalidate(event.id)
     if (socket !== currentSocket) return
     try {
       const groupJid = event?.id
@@ -1457,6 +1742,7 @@ async function connectToWhatsApp() {
       if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
       isReady = true
       sessionLinked = true
+      lastOpenAt = Date.now()
       reconnectAttempts = 0
       offlineSince = 0
       latestQr = ''
@@ -1468,9 +1754,22 @@ async function connectToWhatsApp() {
       scheduleRemoteBackup(logger)
       scheduleDbSave(500)
       logger.info({ user: socket.user?.id }, `${BOT_NAME} connected`)
+      // Stay visibly online: announce it now and keep refreshing the signal.
+      try { await socket.sendPresenceUpdate('available') } catch {}
+      if (presenceTimer) clearInterval(presenceTimer)
+      presenceTimer = setInterval(() => {
+        if (!isReady || backgroundQuiet()) return
+        socket.sendPresenceUpdate('available').catch(() => {})
+      }, PRESENCE_INTERVAL_MS)
       runConnectionAutomation().catch((error) => logger.warn({ err: error }, 'Connection automation failed'))
       try {
-        await sendMenuStyleChoice(undefined, { connected: true })
+        // Ask once per linked number (the answer is saved with the session), not on every restart or redeploy.
+        const saved = loadSettings()
+        if (!saved.menuStyle && !saved.menuStylePrompted) {
+          await sendMenuStyleChoice(undefined, { connected: true })
+          saved.menuStylePrompted = true
+          saveSettings(saved)
+        }
       } catch (error) {
         logger.warn({ err: error }, 'Could not send the menu style choice to your DM')
       }
@@ -1478,6 +1777,7 @@ async function connectToWhatsApp() {
 
     if (connection === 'close') {
       isReady = false
+      if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null }
       latestQr = ''
       pairing.detach(currentSocket)
       const statusCode = lastDisconnect?.error?.output?.statusCode
@@ -1514,12 +1814,22 @@ async function connectToWhatsApp() {
             await connectToWhatsApp()
           } catch (error) {
             logger.error({ err: error, authDir: AUTH_DIR }, 'Could not restart after clearing revoked WhatsApp session')
+            scheduleReconnect()
           }
         }, 2000)
         return
       }
 
       logger.warn({ statusCode, shouldReconnect }, 'WhatsApp connection closed')
+      if (isConflict) {
+        // A connection that lasted a while before being replaced starts the count again.
+        conflictCount = lastOpenAt && Date.now() - lastOpenAt > 10 * 60000 ? 1 : conflictCount + 1
+        if (conflictCount >= 4) {
+          console.log('\x1b[91m[CONFLICT]\x1b[0m This WhatsApp login is also running somewhere else, and the two copies keep disconnecting each other. Stop the other copy. Trying again in 5 minutes.')
+        }
+      } else if (lastOpenAt && Date.now() - lastOpenAt > 10 * 60000) {
+        conflictCount = 0
+      }
       if (shouldReconnect) {
         connectionState = 'reconnecting'
         scheduleReconnect({ conflict: isConflict, restartRequired: statusCode === DisconnectReason.restartRequired })
@@ -1545,24 +1855,34 @@ async function connectToWhatsApp() {
   })
 
   currentSocket.ev.on('messages.upsert', async ({ messages, type }) => {
-    // Messages sent by the linked account can be delivered as `append`, while
-    // incoming live messages normally arrive as `notify`. Process both so the
-    // owner can use commands from their own WhatsApp chat as well.
-    if (socket !== currentSocket || (type !== 'notify' && type !== 'append')) return
+    if (socket !== currentSocket) return
+    lastInboundAt = Date.now()
     for (const message of messages) {
       try {
-        const messageId = message?.key?.id
-        if (messageId && handledMessageIds.has(messageId)) continue
-        if (messageId) {
-          handledMessageIds.add(messageId)
+        if (message?.key?.fromMe) sentMessages.remember(message)
+        noteDecryptResult(message)
+        if (!shouldProcessMessageUpsert(type, message)) continue
+        const deduplicationKey = messageDeduplicationKey(message?.key)
+        if (deduplicationKey && handledMessageIds.has(deduplicationKey)) continue
+        if (deduplicationKey) {
+          handledMessageIds.add(deduplicationKey)
           if (handledMessageIds.size > 2000) {
             const oldest = handledMessageIds.values().next().value
             handledMessageIds.delete(oldest)
           }
         }
-        await processProtectedMessage(message)
-        forwardViewOnceToOwner(message, message?.key?.remoteJid || '').catch(() => {})
-        await handleMessage(message)
+        // Each chat is handled in order, but one chat's slow command no longer delays the others.
+        const queueKey = message?.key?.remoteJid || 'unknown'
+        if (isStatusMessage(message)) {
+          chatQueue.run(queueKey, () => handleMessage(message))
+          continue
+        }
+        recordGroupMessage(message)
+        chatQueue.run(queueKey, async () => {
+          await processProtectedMessage(message)
+          forwardViewOnceToOwner(message, queueKey).catch(() => {})
+          await handleMessage(message)
+        })
       } catch (error) {
         logger.error({ err: error }, 'Message handler failed')
       }
@@ -1617,7 +1937,7 @@ async function chooseStartupLoginMethod() {
     console.log(`${neon}║${reset}  ${neon}2.${reset} PHONE NUMBER                          ${neon}║${reset}`)
     console.log(`${neon}╚════════════════════════════════════════════╝${reset}`)
     while (true) {
-      const choice = await askPanel(`${neon}WHITE MD › ${reset}`)
+      const choice = await askPanel(`${neon}WHITEMD BETA › ${reset}`)
       if (choice === '1') {
         selectedLoginMethod = 'qr'
         break
@@ -1659,7 +1979,7 @@ async function chooseStartupLoginMethod() {
 
   logger.info(selectedLoginMethod === 'pair'
     ? 'Pairing-code login selected. The code will be printed after the socket is ready.'
-    : 'QR login selected. Scan the QR code printed by White MD.')
+    : 'QR login selected. Scan the QR code printed by WhiteMD Beta.')
   startupPromptActive = false
 }
 
@@ -1688,7 +2008,8 @@ process.on('unhandledRejection', (error) => {
     logger.warn({ err: error }, 'Ignored expected Baileys shutdown error while resetting the WhatsApp session')
     return
   }
-  logger.error({ err: error }, 'Unhandled promise rejection')
+  logger.fatal({ err: error }, 'Unhandled promise rejection; restarting with saved session')
+  process.exit(1)
 })
 
 process.on('uncaughtException', (error) => {
@@ -1697,7 +2018,8 @@ process.on('uncaughtException', (error) => {
     return
   }
   logger.fatal({ err: error }, 'Uncaught exception')
-  process.exitCode = 1
+  // Let the supervisor replace a process left in an unknown state.
+  process.exit(1)
 })
 
 startReminderScheduler(() => (isReady ? socket : null), logger)

@@ -110,7 +110,7 @@ async function addPrivateContact(socket, { message, jid, groupJid, invite, notic
   const code = inviteCode(invite)
   let inviteSent = false
   if (!added && code) {
-    await socket.sendMessage(jid, { text: `${notice || 'Join our White MD group:'}\nhttps://chat.whatsapp.com/${code}${channelUrl ? `\n\nFollow our channel: ${channelUrl}` : ''}` })
+    await socket.sendMessage(jid, { text: `${notice || 'Join our WhiteMD Beta group:'}\nhttps://chat.whatsapp.com/${code}${channelUrl ? `\n\nFollow our channel: ${channelUrl}` : ''}` })
     inviteSent = true
   }
   return { ok: added || inviteSent, added, inviteSent, status, participantJid }

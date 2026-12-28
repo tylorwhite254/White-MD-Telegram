@@ -1,0 +1,11 @@
+# Bot architecture
+- Default and compatibility launch commands use src/start.js so Telegram setup completes before supervision starts.
+- Missing Telegram credentials are collected by startup-setup.js and persisted privately in DATA_DIR; explicit valid environment settings take priority.
+- Keep the local Telegram ownership/session index in DATA_DIR so WhatsApp restarts do not depend on Telegram availability; Telegram session uploads remain manual.
+- Use child-recovery.js for managed session error/exit retries and cancel retries on stop/replacement to prevent duplicate or resurrected sessions.
+- Keep WhatsApp credentials on transient reconnects; only clear revoked sessions or explicitly deleted sessions, since a revoked login requires pairing again.
+- Keep optional WhatsApp traffic (message-edit animations, presence, status reactions) slow and behind the rate-limit pause in src/index.js; fast background traffic gets numbers throttled and the bot goes silent.
+- Read group details through socket.groupMetadata (cached, invalidated on group events) and keep getMessage/msgRetryCounterCache on the socket so replies can be resent.
+- Handle incoming messages through the per-chat queue so one slow command never delays other chats.
+- Keep menu presentation in src/lib/menu-presentation.js and independent from access mode; the iPhone style must never modify public/private permissions.
+- Route single and multi launch wrappers through src/start.js; manager fatal errors exit for a clean supervised replacement.

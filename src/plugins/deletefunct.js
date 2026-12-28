@@ -20,7 +20,7 @@ module.exports = {
 
   async execute({ socket, jid, message, args, command, config, prefix }) {
     if (!ownerAllowed(message, jid, config?.ownerNumber)) {
-      await socket.sendMessage(jid, { text: 'Only the White MD owner can change command availability.' }, { quoted: message })
+      await socket.sendMessage(jid, { text: 'Only the WhiteMD Beta owner can change command availability.' }, { quoted: message })
       return
     }
 

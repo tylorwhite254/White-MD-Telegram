@@ -7,7 +7,7 @@ function managerPairingPage({ max = 10 } = {}) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>White MD — Link a number</title>
+<title>WhiteMD Beta — Link a number</title>
 <style>
   :root { color-scheme: dark; --bg:#0b0f14; --card:#121922; --line:#223041; --text:#eef4fb; --muted:#8fa3b8; --accent:#25d366; --err:#ef4444; }
   * { box-sizing:border-box; }
@@ -32,7 +32,7 @@ function managerPairingPage({ max = 10 } = {}) {
 </head>
 <body>
 <main class="card">
-  <h1>White MD</h1>
+  <h1>WhiteMD Beta</h1>
   <p>Link a WhatsApp number to bring the bot online. Up to ${Number(max) || 10} numbers can be linked. <span id="count"></span></p>
   <div id="secretWrap" class="hidden">
     <label for="secret">Pairing secret</label>
@@ -92,8 +92,15 @@ $('pairBtn').onclick = async () => {
   $('codeBox').classList.add('hidden');
   setMsg('Asking WhatsApp for a code. This can take up to a minute…');
   try {
-    const r = await fetch('/api/sessions', { method: 'POST', headers: headers(), body: JSON.stringify({ phone }) });
-    const d = await r.json();
+    let r = await fetch('/api/sessions', { method: 'POST', headers: headers(), body: JSON.stringify({ phone }) });
+    let d = await r.json();
+    if (!d.ok && d.reason === 'duplicate' && d.replaceable) {
+      if (!confirm('+' + phone + ' is already paired. Delete that session and pair again?')) return;
+      setMsg('Removing the old session, then asking WhatsApp for a fresh code…');
+      await new Promise((res) => setTimeout(res, 4000));
+      r = await fetch('/api/sessions', { method: 'POST', headers: headers(), body: JSON.stringify({ phone, replace: true }) });
+      d = await r.json();
+    }
     if (!d.ok) return setMsg(d.error || 'Pairing failed.', true);
     if (d.token) localStorage.setItem(KEY, JSON.stringify([...new Set([...tokens(), d.token])]));
     $('codeValue').textContent = d.code;

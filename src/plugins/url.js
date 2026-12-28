@@ -155,8 +155,8 @@ module.exports = {
       }
       const { url, host } = await uploadAnywhere(buffer, info.filename, logger)
       await socket.sendMessage(jid, {
-        text: `Public URL:\n${url}\n\nUploaded by White MD via ${host}.`,
-        contextInfo: { externalAdReply: { title: 'White MD public media URL', body: `${host} upload` } }
+        text: `Public URL:\n${url}\n\nUploaded by WhiteMD Beta via ${host}.`,
+        contextInfo: { externalAdReply: { title: 'WhiteMD Beta public media URL', body: `${host} upload` } }
       }, { quoted: message })
     } catch (error) {
       logger?.error?.({ err: error }, 'Media-to-URL command failed')

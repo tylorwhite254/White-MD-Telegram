@@ -9,7 +9,7 @@ const axios = require('axios');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const settings = {}; // White MD reads MUSIC_APIS from the environment
+const settings = {}; // WhiteMD Beta reads MUSIC_APIS from the environment
 const formatWhatsAppReply = (text, { title } = {}) => (title ? `*${String(title).toUpperCase()}*
 ` : '') + text;
 const logError = (scope, message) => console.error(`[${scope}]`, message);

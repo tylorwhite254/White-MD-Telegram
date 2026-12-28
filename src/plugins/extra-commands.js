@@ -124,7 +124,7 @@ module.exports = {
         const maint = getMaintenance()
         const ar = loadAutoReply()
         return reply(
-          `📊 *${config.botName || 'White MD'} Dashboard*\n\n` +
+          `📊 *${config.botName || 'WhiteMD Beta'} Dashboard*\n\n` +
           `⏱️ *Uptime:* ${formatDuration(process.uptime())}\n` +
           `💾 *RAM:* ${memMb} MB (Node ${process.version})\n` +
           `⚡ *Prefix:* ${prefix}\n` +

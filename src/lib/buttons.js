@@ -1,7 +1,7 @@
 'use strict'
 
 /**
- * Buttons for White MD.
+ * Buttons for WhiteMD Beta.
  *
  * WhatsApp no longer shows the old `buttons: [...]` messages from linked-device bots, so this
  * helper sends the newer interactive format (quick-reply buttons and pick-lists). If WhatsApp
@@ -158,7 +158,7 @@ function quotedContext(quoted) {
  *
  *   await sendButtons(socket, jid, {
  *     text: 'Pick one',
- *     footer: 'White MD',
+ *     footer: 'WhiteMD Beta',
  *     image: { url: 'https://…' },            // optional, or a Buffer (video: works the same way)
  *     buttons: [{ id: '.ping', text: 'Ping' }], // up to 3; more become a pick-list
  *     list: { title: 'Categories', rows: [{ id: '.category:fun', title: 'Fun', description: '12 commands' }] }
@@ -195,7 +195,7 @@ async function sendButtons(socket, jid, opts = {}, { quoted, noFallback = false,
     const interactiveMessage = {
       header,
       body: { text: String(opts.text || '').slice(0, BODY_LIMIT) },
-      footer: { text: opts.footer || process.env.BOT_NAME || 'White MD' },
+      footer: { text: opts.footer || process.env.BOT_NAME || 'WhiteMD Beta' },
       nativeFlowMessage: { buttons: native, messageParamsJson: '' },
       contextInfo: {
         ...stripChannelTags(opts.contextInfo),

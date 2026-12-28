@@ -65,16 +65,8 @@ const SAVAGE_SCORERS_LEAGUES = { epl: 'epl-scorers' }
 // longer takes results down completely.
 const ESPN_SLUGS = {
     epl: 'eng.1', laliga: 'esp.1', bundesliga: 'ger.1', seriea: 'ita.1',
-    ligue1: 'fra.1', cl: 'uefa.champions', efl: 'eng.2', el: 'uefa.europa',
+    ligue1: 'fra.1', cl: 'uefa.champions', efl: 'eng.2', el: 'uefa.europa', wc: 'fifa.world',
 }
-
-// Free token for football-data.org (allows 10 req/min) — kept as the proven
-// fallback for every league/type Savage doesn't cover, and for whenever
-// Savage itself is down or its response shape doesn't parse as expected.
-// The hardcoded one below can expire/get revoked over time — set
-// FOOTBALL_DATA_TOKEN in .env with a fresh free token from
-// https://www.football-data.org/client/register to override it.
-const TOKEN = process.env.FOOTBALL_DATA_TOKEN || '7b7639a1b6d5476aae3c2e6e70b4cf08'
 
 function isoDate(d) { return d.toISOString().slice(0, 10) }
 function addDays(base, n) { const d = new Date(base); d.setDate(d.getDate() + n); return d }
@@ -95,16 +87,6 @@ async function savageFetch(endpoint, params = {}) {
     const res = await fetch(url, { signal: AbortSignal.timeout(15000) })
     const data = await res.json()
     if (!res.ok || data?.error) throw new Error(data?.error || `Savage sports HTTP ${res.status}`)
-    return data
-}
-
-async function fbFetch(code, path) {
-    const res = await fetch(`https://api.football-data.org/v4/competitions/${code}/${path}`, {
-        headers: { 'X-Auth-Token': TOKEN },
-        signal: AbortSignal.timeout(15000)
-    })
-    const data = await res.json()
-    if (data.errorCode) throw new Error(data.message || 'API error')
     return data
 }
 
@@ -201,56 +183,99 @@ function parseEspnStandings(data) {
     return rows.every(Boolean) ? rows.join('\n') : null
 }
 
+// ── Primary source: ESPN's free public API (no key, can't expire).
+// The scoreboard only accepts a single day, so results/upcoming fetch each day of the
+// window in parallel and keep only finished (results) or not-yet-started (upcoming) games.
+const ESPN_SITE = 'https://site.api.espn.com/apis/site/v2/sports/soccer'
+const ymd = (d) => d.toISOString().slice(0, 10).replace(/-/g, '')
+
+async function espnJson(url) {
+    const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 WhiteMD' }, signal: AbortSignal.timeout(15000) })
+    if (!res.ok) throw new Error(`ESPN HTTP ${res.status}`)
+    return res.json()
+}
+
+async function espnMatches(slug, type) {
+    const today = new Date()
+    const days = []
+    for (let i = 0; i < 15; i += 1) days.push(addDays(today, type === 'upcoming' ? i : -i))
+    const pages = await Promise.allSettled(days.map((d) => espnJson(`${ESPN_SITE}/${slug}/scoreboard?dates=${ymd(d)}`)))
+    const seen = new Set()
+    const events = []
+    for (const page of pages) {
+        if (page.status !== 'fulfilled') continue
+        for (const e of page.value.events || []) {
+            if (seen.has(e.id)) continue
+            seen.add(e.id)
+            const state = e.status?.type?.state
+            if (type === 'upcoming' ? state === 'pre' : e.status?.type?.completed) events.push(e)
+        }
+    }
+    return { matches: espnToFbShape(events) }
+}
+
+async function espnScorers(slug) {
+    const data = await espnJson(`https://site.web.api.espn.com/apis/site/v2/sports/soccer/${slug}/statistics`)
+    const goals = (data.stats || []).find((s) => s.name === 'goalsLeaders')?.leaders || []
+    if (!goals.length) return null
+    return goals.slice(0, 10).map((l, i) => {
+        const goalsNum = (String(l.displayValue || '').match(/Goals:\s*(\d+)/) || [])[1] ?? l.value ?? '?'
+        const team = l.athlete?.team?.shortDisplayName || l.athlete?.team?.displayName || ''
+        return `┃ ${i + 1}. *${l.athlete?.displayName || '?'}*${team ? ` (${team})` : ''} — ${goalsNum} ⚽`
+    }).join('\n')
+}
+
+async function espnFirst(league, type) {
+    const slug = ESPN_SLUGS[league]
+    if (!slug) return null
+    try {
+        if (type === 'standings') return parseEspnStandings(await espnStandingsFetch(slug))
+        if (type === 'scorers') return await espnScorers(slug)
+        const data = await espnMatches(slug, type)
+        return type === 'upcoming' ? parseUpcoming(data) : parseResults(data)
+    } catch {
+        return null
+    }
+}
+
+// Backup: TheSportsDB public API (free shared key "123", no sign-up, no expiry).
+const TSDB = 'https://www.thesportsdb.com/api/v1/json/123'
+const TSDB_IDS = { epl: 4328, laliga: 4335, bundesliga: 4331, seriea: 4332, ligue1: 4334, cl: 4480, efl: 4329, el: 4481, wc: 4429 }
+
+function tsdbSeason() {
+    const d = new Date(); const y = d.getUTCFullYear()
+    return d.getUTCMonth() >= 6 ? `${y}-${y + 1}` : `${y - 1}-${y}`
+}
+
+function tsdbToFbShape(events) {
+    return (events || []).filter(e => e?.strHomeTeam && e?.strAwayTeam).map(e => ({
+        utcDate: e.strTimestamp ? e.strTimestamp + (e.strTimestamp.endsWith('Z') ? '' : 'Z') : `${e.dateEvent}T${e.strTime || '00:00:00'}Z`,
+        homeTeam: { name: e.strHomeTeam }, awayTeam: { name: e.strAwayTeam },
+        score: { fullTime: { home: e.intHomeScore ?? '?', away: e.intAwayScore ?? '?' } },
+    }))
+}
+
+async function tsdbFetch(league, type) {
+    const id = TSDB_IDS[league]
+    if (!id) return null
+    if (type === 'standings') {
+        const data = await espnJson(`${TSDB}/lookuptable.php?l=${id}&s=${tsdbSeason()}`)
+        const table = (data.table || []).slice(0, 10)
+        if (!table.length) return null
+        return table.map(t => `┃ ${String(t.intRank).padStart(2)}. ${t.strTeam} — *${t.intPoints}pts* (${t.intWin}W ${t.intDraw}D ${t.intLoss}L)`).join('\n')
+    }
+    if (type === 'scorers') return null
+    const ep = type === 'upcoming' ? 'eventsnextleague' : 'eventspastleague'
+    const data = await espnJson(`${TSDB}/${ep}.php?id=${id}`)
+    const shaped = { matches: tsdbToFbShape(data.events) }
+    return type === 'upcoming' ? parseUpcoming(shaped) : parseResults(shaped)
+}
+
+// ESPN first (full data), TheSportsDB as backup. Both are public and need no token.
 async function fetchAndParse(league, code, type) {
-    if (type === 'standings' && SAVAGE_STANDINGS_LEAGUES[league]) {
-        try {
-            const data = await savageFetch(SAVAGE_STANDINGS_LEAGUES[league])
-            const parsed = parseStandings(data)
-            if (parsed) return parsed
-        } catch { /* fall through to football-data.org below */ }
-    }
-    // ESPN standings next — no key needed, so it can't go dark the way a
-    // free football-data.org token eventually does. Covers every league
-    // ESPN has a slug for, not just the one Savage supports.
-    if (type === 'standings' && ESPN_SLUGS[league]) {
-        try {
-            const data = await espnStandingsFetch(ESPN_SLUGS[league])
-            const parsed = parseEspnStandings(data)
-            if (parsed) return parsed
-        } catch { /* fall through */ }
-    }
-    if (type === 'scorers' && SAVAGE_SCORERS_LEAGUES[league]) {
-        try {
-            const data = await savageFetch(SAVAGE_SCORERS_LEAGUES[league])
-            const parsed = parseScorers(data)
-            if (parsed) return parsed
-        } catch { /* fall through */ }
-    }
-    if ((type === 'matches' || type === 'upcoming') && SAVAGE_LEAGUES[league]) {
-        try {
-            const data = await savageFetch(SAVAGE_LEAGUES[league], dateWindow(type))
-            const parsed = type === 'upcoming' ? parseUpcoming(data) : parseResults(data)
-            if (parsed) return parsed
-        } catch { /* fall through */ }
-    }
-
-    // ESPN next — needs no key/token at all, so it can't go dark the way a
-    // free football-data.org token eventually does.
-    if ((type === 'matches' || type === 'upcoming') && ESPN_SLUGS[league]) {
-        try {
-            const data = await espnFetch(ESPN_SLUGS[league])
-            const parsed = type === 'upcoming' ? parseUpcoming(data) : parseResults(data)
-            if (parsed) return parsed
-        } catch { /* fall through to football-data.org below */ }
-    }
-
-    // football-data.org fallback — covers every league Savage/ESPN don't,
-    // and catches both being down or returning something unparseable.
-    if (type === 'standings') return parseStandings(await fbFetch(code, 'standings'))
-    if (type === 'matches')   return parseResults(await fbFetch(code, 'matches?status=FINISHED&limit=8'))
-    if (type === 'upcoming')  return parseUpcoming(await fbFetch(code, 'matches?status=SCHEDULED&limit=8'))
-    if (type === 'scorers')   return parseScorers(await fbFetch(code, 'scorers?limit=10'))
-    return null
+    const primary = await espnFirst(league, type)
+    if (primary) return primary
+    try { return await tsdbFetch(league, type) } catch { return null }
 }
 
 async function handleSports(sock, from, cmd, msg, extra) {
@@ -304,12 +329,8 @@ async function handleSports(sock, from, cmd, msg, extra) {
 
     } catch (err) {
         try { await sock.sendMessage(from, { delete: wait.key }) } catch {}
-        const tokenDead = /invalid.*token|token.*invalid/i.test(err.message || '')
-        const hint = tokenDead
-            ? `💡 The free football-data.org fallback token has expired. Get a new free one at https://www.football-data.org/client/register and set FOOTBALL_DATA_TOKEN in .env.`
-            : `💡 Both sources (Savage API and the free football-data.org fallback) failed. Try again shortly.`
         await sock.sendMessage(from, {
-            text: `❌ *${name} ${type} unavailable*\n_${err.message}_\n\n${hint}`
+            text: `❌ *${name} ${type} unavailable*\n\n💡 No data right now from ESPN or TheSportsDB. Try again shortly.`
         }, { quoted: msg })
     }
 }

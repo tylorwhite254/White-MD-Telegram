@@ -83,7 +83,7 @@ module.exports = {
     if (!url) throw new Error('WaveSpeedAI FLUX timed out before returning an image')
     await socket.sendMessage(jid, {
       image: { url },
-      caption: `FLUX 3 image\n\nPrompt: ${prompt.slice(0, 800)}\n\nCreated with White MD`
+      caption: `FLUX 3 image\n\nPrompt: ${prompt.slice(0, 800)}\n\nCreated with WhiteMD Beta`
     }, { quoted: message })
   }
 }

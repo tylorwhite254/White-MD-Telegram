@@ -39,7 +39,7 @@ function participantIds(participant) {
 }
 
 function botIds(socket) {
-  return [socket?.user?.id, socket?.user?.lid, socket?.user?.phoneNumber].map(num).filter(Boolean)
+  return [socket?.user?.id, socket?.user?.lid, socket?.user?.phoneNumber, socket?.user?.pn].map(num).filter(Boolean)
 }
 
 // Every id the sender of a message is known by (digits only).

@@ -74,7 +74,7 @@ async function getGroupContext({ socket, message, jid, config, command }) {
     return null
   }
   if (!NO_BOT_ADMIN.has(command) && !access.botIsAdmin) {
-    await socket.sendMessage(jid, { text: 'Please make White MD a group administrator first.' })
+    await socket.sendMessage(jid, { text: 'Please make WhiteMD Beta a group administrator first.' })
     return null
   }
 

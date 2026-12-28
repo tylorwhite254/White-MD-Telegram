@@ -26,7 +26,7 @@ module.exports = {
 
     const dmJid = (socket.user?.id || jid).replace(/:\d+(?=@)/, '')
     await socket.sendMessage(dmJid, {
-      text: `🔐 *White MD Portable SESSION_ID*\n\nKeep this secret! Paste it into your host's *SESSION_ID* environment variable so your bot restores automatically if the disk resets.\n\n*Storage folder:* ${DATA_DIR}\n*Auth folder:* ${AUTH_DIR}`
+      text: `🔐 *WhiteMD Beta Portable SESSION_ID*\n\nKeep this secret! Paste it into your host's *SESSION_ID* environment variable so your bot restores automatically if the disk resets.\n\n*Storage folder:* ${DATA_DIR}\n*Auth folder:* ${AUTH_DIR}`
     })
     await socket.sendMessage(dmJid, { text: sessionId })
 

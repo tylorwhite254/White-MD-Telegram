@@ -3,11 +3,11 @@ const assert = require('node:assert/strict')
 const { reconnectDelay, watchdogAction } = require('../src/lib/stability')
 const { resolvePublicBase } = require('../src/lib/hosting')
 
-test('reconnect waits grow from 3s and never exceed one minute', () => {
-  assert.equal(reconnectDelay(0), 3000)
-  assert.equal(reconnectDelay(1), 6000)
-  assert.equal(reconnectDelay(2), 12000)
-  assert.equal(reconnectDelay(50), 60000)
+test('the first drops reconnect within 1s, long outages wait at most 30s', () => {
+  assert.equal(reconnectDelay(0), 1000)
+  assert.equal(reconnectDelay(2), 1000)
+  assert.equal(reconnectDelay(3), 2000)
+  assert.equal(reconnectDelay(50), 30000)
 })
 
 test('a just-accepted pairing code reconnects at once, a session conflict waits longer', () => {

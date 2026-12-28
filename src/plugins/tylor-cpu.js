@@ -23,7 +23,7 @@ module.exports = {
     const memory = process.memoryUsage()
     const load = os.loadavg?.() || []
     const text = [
-      '*White MD server information*',
+      '*WhiteMD Beta server information*',
       '',
       `Uptime: ${Math.floor(process.uptime())} seconds`,
       `Platform: ${process.platform} ${process.arch}`,

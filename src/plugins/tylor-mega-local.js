@@ -98,7 +98,7 @@ module.exports = {
     'rle', 'compress', 'decompress', 'rlecompress', 'cipher', 'encrypt', 'decrypt', 'crypt',
     'units', 'unit', 'convert', 'conv'
   ],
-  description: 'safe local utilities and fun commands adapted natively for White MD',
+  description: 'safe local utilities and fun commands adapted natively for WhiteMD Beta',
 
   async execute({ socket, jid, args, command, message }) {
     let text
@@ -117,7 +117,7 @@ module.exports = {
       const counts = {}
       for (const word of text.toLowerCase().match(/[\p{L}\p{N}']+/gu) || []) counts[word] = (counts[word] || 0) + 1
       const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([word, count]) => `${word} (${count})`).join(', ')
-      output = `*White MD Text Analysis*\nWords: ${stats.words}\nLetters: ${stats.letters}\nCharacters: ${stats.characters}\nSentences: ${stats.sentences}\nEstimated reading grade: ${stats.readingGrade}\nTop words: ${top || 'none'}`
+      output = `*WhiteMD Beta Text Analysis*\nWords: ${stats.words}\nLetters: ${stats.letters}\nCharacters: ${stats.characters}\nSentences: ${stats.sentences}\nEstimated reading grade: ${stats.readingGrade}\nTop words: ${top || 'none'}`
     } else if (['rle', 'compress', 'rlecompress', 'decompress'].includes(command)) {
       const mode = (args[0] || (command === 'decompress' ? 'decode' : 'encode')).toLowerCase()
       text = requireText(args.slice(mode === 'encode' || mode === 'decode' ? 1 : 0), `.${command} encode|decode text`)

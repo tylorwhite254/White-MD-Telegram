@@ -6,8 +6,8 @@ module.exports = {
     const number = config.ownerNumber
     await socket.sendMessage(jid, {
       text: number
-        ? `White MD owner: +${number}`
-        : 'White MD owner contacts:'
+        ? `WhiteMD Beta owner: +${number}`
+        : 'WhiteMD Beta owner contacts:'
     }, { quoted: message })
 
     const configuredContacts = process.env.OWNER_CONTACT_NUMBERS || '+93768814785,+254748840328'

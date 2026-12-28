@@ -132,7 +132,7 @@ async function deliver({ socket, jid, message, items, logger }) {
 
   const pick = best(items, 'video') || best(items, 'audio') || best(items, 'image')
   if (!pick) return
-  const caption = `${pick.type}${pick.quality ? ` ${pick.quality}` : ''} · White MD`
+  const caption = `${pick.type}${pick.quality ? ` ${pick.quality}` : ''} · WhiteMD Beta`
   try {
     if (pick.type === 'video') await socket.sendMessage(jid, { video: { url: pick.url }, caption }, { quoted: message })
     else if (pick.type === 'audio') await socket.sendMessage(jid, { audio: { url: pick.url }, mimetype: 'audio/mpeg' }, { quoted: message })

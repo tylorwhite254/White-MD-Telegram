@@ -11,31 +11,31 @@ module.exports = {
     const isOwner = Boolean(message?.key?.fromMe || (ownerNumber && senderNumber === ownerNumber))
 
     if (!isOwner) {
-      await socket.sendMessage(jid, { text: 'Only the White MD owner can change bot mode.' }, { quoted: message })
+      await socket.sendMessage(jid, { text: 'Only the WhiteMD Beta owner can change bot mode.' }, { quoted: message })
       return
     }
 
     const requested = String(args?.[0] || '').toLowerCase()
     if (!requested) {
       await socket.sendMessage(jid, {
-        text: `Current bot mode: ${config.getBotMode()}\nUsage: ${prefix}mode public\n${prefix}mode private`
+        text: `Current bot mode: ${config.getBotMode()}\nUsage: ${prefix}mode public\n${prefix}mode private\nAppearance (both modes): ${prefix}menustyle iphone`
       }, { quoted: message })
       return
     }
 
     if (!['public', 'private'].includes(requested)) {
       await socket.sendMessage(jid, {
-        text: `Usage: ${prefix}mode public\n${prefix}mode private`
+        text: `Usage: ${prefix}mode public\n${prefix}mode private\nAppearance (both modes): ${prefix}menustyle iphone`
       }, { quoted: message })
       return
     }
 
     config.setBotMode(requested)
     const explanation = requested === 'private'
-      ? 'Only the bot owner can use White MD commands now.'
-      : 'Everyone can use White MD commands now.'
+      ? 'Only the bot owner can use WhiteMD Beta commands now.'
+      : 'Everyone can use WhiteMD Beta commands now.'
     await socket.sendMessage(jid, {
-      text: `White MD mode changed to ${requested}. ${explanation}\nThis setting is saved and will remain after restart.`
+      text: `WhiteMD Beta mode changed to ${requested}. ${explanation}\nThis setting is saved and will remain after restart.`
     }, { quoted: message })
   }
 }

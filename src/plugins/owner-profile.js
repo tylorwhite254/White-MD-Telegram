@@ -57,7 +57,7 @@ module.exports = {
     if (['about', 'botabout', 'botinfo', 'info', 'settings'].includes(command)) {
       await socket.sendMessage(jid, {
         text: [
-          '*White MD*',
+          '*WhiteMD Beta*',
           '',
           'Owner: Tylor White',
           'Library: @whiskeysockets/baileys',

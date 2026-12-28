@@ -152,7 +152,7 @@ async function inspectMedia(url) {
   }
 }
 
-async function sendMediaOrText({ socket, jid, result, caption = 'White MD' }) {
+async function sendMediaOrText({ socket, jid, result, caption = 'WhiteMD Beta' }) {
   const url = findUrl(result)
   if (!url) {
     const text = typeof result === 'string' ? result : JSON.stringify(result, null, 2)
@@ -403,7 +403,7 @@ async function executeCommand(command, args) {
   if (command === 'tylorytcomment') {
     const text = args.join(' ').trim()
     if (!text) throw new Error('Usage: .tylorytcomment your comment')
-    return fetchJson(apiPath('/fake/ytcomment'), { text, username: process.env.CARD_AUTHOR || 'White MD', theme: CARD_THEME })
+    return fetchJson(apiPath('/fake/ytcomment'), { text, username: process.env.CARD_AUTHOR || 'WhiteMD Beta', theme: CARD_THEME })
   }
   throw new Error('Unknown extra command')
 }
@@ -441,7 +441,7 @@ module.exports = {
         await socket.sendMessage(jid, {
           image: media.buffer,
           mimetype: media.contentType,
-          caption: `*AI image*\n${prompt.slice(0, 500)}\n\nCreated by White MD`
+          caption: `*AI image*\n${prompt.slice(0, 500)}\n\nCreated by WhiteMD Beta`
         })
         return
       }
@@ -488,17 +488,17 @@ module.exports = {
           ? game.options.map((option, index) => `${index + 1}. ${option}`).join('\n')
           : ''
         await socket.sendMessage(jid, {
-          text: `*White MD Trivia*\n\n${game.question || 'No question returned.'}\n\n${options}\n\nReply with the correct answer.\nCategory: ${game.category || 'General'}\nDifficulty: ${game.difficulty || 'easy'}\n\nAnswer: ${game.answer || 'Unavailable'}`
+          text: `*WhiteMD Beta Trivia*\n\n${game.question || 'No question returned.'}\n\n${options}\n\nReply with the correct answer.\nCategory: ${game.category || 'General'}\nDifficulty: ${game.difficulty || 'easy'}\n\nAnswer: ${game.answer || 'Unavailable'}`
         })
         return
       }
       if (command === 'truth') {
-        await socket.sendMessage(jid, { text: `*White MD Truth*\n\n${result?.text || result}` })
+        await socket.sendMessage(jid, { text: `*WhiteMD Beta Truth*\n\n${result?.text || result}` })
         return
       }
       if (command === 'riddle') {
         await socket.sendMessage(jid, {
-          text: `*White MD Riddle*\n\n${result?.riddle || 'No riddle returned.'}\n\nAnswer: ${result?.answer || 'Unavailable'}`
+          text: `*WhiteMD Beta Riddle*\n\n${result?.riddle || 'No riddle returned.'}\n\nAnswer: ${result?.answer || 'Unavailable'}`
         })
         return
       }
@@ -519,7 +519,7 @@ module.exports = {
       if (command === 'translate') {
         const translation = result || {}
         await socket.sendMessage(jid, {
-          text: `*White MD Translation*\n\nOriginal: ${translation.text || ''}\nTranslated: ${translation.translated || ''}\nLanguage: ${translation.to || ''}`
+          text: `*WhiteMD Beta Translation*\n\nOriginal: ${translation.text || ''}\nTranslated: ${translation.translated || ''}\nLanguage: ${translation.to || ''}`
         })
         return
       }
@@ -599,7 +599,7 @@ module.exports = {
         })
         return
       }
-      await sendMediaOrText({ socket, jid, result, caption: `Created by White MD (${command})` })
+      await sendMediaOrText({ socket, jid, result, caption: `Created by WhiteMD Beta (${command})` })
     } catch (error) {
       logger.error({ err: error, command }, 'Extra command failed')
       await socket.sendMessage(jid, { text: error.message || 'The command failed. Try again later.' })

@@ -13,8 +13,9 @@ exports.default = {
     async handler(sock, message, args, context) {
         const chatId = context.chatId || message.key.remoteJid;
         try {
-            const apiKey = 'dcd720a6f1914e2d9dba9790c188c08c';
-            const response = await axios_1.default.get(`https://newsapi.org/v2/top-headlines?country=us&apiKey=${apiKey}`);
+            const apiKey = process.env.NEWS_API_KEY;
+            if (!apiKey) throw new Error('NEWS_API_KEY is not configured');
+            const response = await axios_1.default.get(`https://newsapi.org/v2/top-headlines?country=us&apiKey=${encodeURIComponent(apiKey)}`);
             if (!response.data || !response.data.articles)
                 throw new Error('Invalid API response');
             const articles = response.data.articles.slice(0, 5);

@@ -32,4 +32,41 @@ function channelContext({ channelJid, channelName } = {}) {
   return context
 }
 
-module.exports = { verifiedQuote, channelContext, fancyEnabled }
+// Menu quote: a verified "WhatsApp Business • Status" order card with a small photo on its
+// right end (assets/menu-quote-thumb.jpeg), shown right above the menu picture/video.
+let quoteThumb
+function menuQuoteThumb() {
+  if (quoteThumb !== undefined) return quoteThumb
+  try {
+    quoteThumb = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'assets', 'menu-quote-thumb.jpeg'))
+  } catch {
+    quoteThumb = null
+  }
+  return quoteThumb
+}
+
+function menuQuote(title = 'WhatsApp Business', itemName = 'WhiteMD') {
+  if (!fancyEnabled()) return undefined
+  const thumb = menuQuoteThumb()
+  if (!thumb) return verifiedQuote(title)
+  return {
+    key: { remoteJid: 'status@broadcast', participant: '0@s.whatsapp.net', fromMe: false, id: 'WHITEMDMENUQUOTE' },
+    message: {
+      orderMessage: {
+        orderId: '7262021997164101',
+        thumbnail: thumb,
+        itemCount: 1,
+        status: 1,
+        surface: 1,
+        message: itemName,
+        orderTitle: title,
+        sellerJid: '0@s.whatsapp.net',
+        token: 'AR4flJ+gzJw9zdUj+RpekLK8gqSiyei/OVDUFQRcmFmqqQ==',
+        totalAmount1000: '720000000',
+        totalCurrencyCode: 'XXX'
+      }
+    }
+  }
+}
+
+module.exports = { verifiedQuote, menuQuote, channelContext, fancyEnabled }

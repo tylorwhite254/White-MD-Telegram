@@ -52,7 +52,7 @@ async function request(url, options = {}, settings = {}) {
           continue
         }
         const resource = settings.resource || settings.label || 'API'
-        const error = new Error(`Requested resource: ${resource}\nYour White MD daily request has reached its limit. Try again later or configure another provider.`)
+        const error = new Error(`Requested resource: ${resource}\nYour WhiteMD Beta daily request has reached its limit. Try again later or configure another provider.`)
         error.code = 'RATE_LIMITED'
         error.status = 429
         error.retryAfterMs = delay

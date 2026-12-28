@@ -1,0 +1,30 @@
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { PassThrough, Writable } = require('node:stream')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { askTelegramSetup } = require('../src/lib/startup-setup')
+for (const noColor of [false, true]) test(`hosting console receives complete prompts before input; NO_COLOR=${noColor}`, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'console-prompt-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const input = new PassThrough()
+  const chunks = []
+  const output = new Writable({ write(c, e, done) { chunks.push(c.toString()); done() } })
+  const env = { DATA_DIR: dir, ...(noColor ? { NO_COLOR: '1' } : {}) }
+  const run = askTelegramSetup({ env, input, output })
+  const prompt = chunks.find(c => c.includes('Enter Telegram Bot Token:'))
+  assert.ok(prompt, 'token question must be printed before any answer')
+  assert.ok(prompt.endsWith('\n'), 'hosting panels must receive a complete line')
+  assert.equal(prompt.includes('\x1b[1;38;2;57;255;136m'), !noColor)
+  const fake = '12345:' + 'T'.repeat(30)
+  input.write(fake+'\n')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(chunks.some(c => c.includes('Enter Telegram Admin ID') && c.endsWith('\n')))
+  input.end('123\n')
+  await run
+  assert.ok(!chunks.join('').includes(fake))
+  assert.ok(chunks.join('').indexOf('CONFIGURATION COMPLETE') > chunks.join('').indexOf('Enter Telegram Admin ID'))
+  if (noColor) assert.ok(!chunks.join('').includes('\x1b'))
+})

@@ -77,7 +77,7 @@ module.exports = {
         return
       }
 
-      const title = String(result.title || 'White MD TikTok').trim().slice(0, 200)
+      const title = String(result.title || 'WhiteMD Beta TikTok').trim().slice(0, 200)
       const isAudio = media.contentType.startsWith('audio/')
       if (isAudio) {
         await socket.sendMessage(jid, {
@@ -85,14 +85,14 @@ module.exports = {
           mimetype: media.contentType || 'audio/mpeg',
           fileName: 'white-md-tiktok-audio.mp3',
           ptt: false,
-          caption: `*${title}*\n\nDownloaded by White MD`
+          caption: `*${title}*\n\nDownloaded by WhiteMD Beta`
         })
       } else {
         await socket.sendMessage(jid, {
           video: { url: downloadUrl },
           mimetype: media.contentType || 'video/mp4',
           fileName: 'white-md-tiktok.mp4',
-          caption: `*${title}*\n\nDownloaded by White MD`
+          caption: `*${title}*\n\nDownloaded by WhiteMD Beta`
         })
       }
     } catch (error) {

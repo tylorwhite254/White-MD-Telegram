@@ -57,7 +57,7 @@ module.exports = {
           return
         }
         const imageUrl = `https://api.memegen.link/images/custom/-/${encodeURIComponent(text)}.png?background=`
-        await socket.sendMessage(jid, { image: { url: imageUrl }, caption: 'White MD • Memegen' })
+        await socket.sendMessage(jid, { image: { url: imageUrl }, caption: 'WhiteMD Beta • Memegen' })
         return
       }
 
@@ -98,7 +98,7 @@ module.exports = {
         if (!response.ok) throw new Error(`Maher maths solver returned HTTP ${response.status}`)
         const answer = findText(await response.json())
         if (!answer) throw new Error('Maher maths solver returned no answer')
-        await socket.sendMessage(jid, { text: `*White MD Maths Solver*\n\n${answer}` })
+        await socket.sendMessage(jid, { text: `*WhiteMD Beta Maths Solver*\n\n${answer}` })
         return
       }
 
@@ -113,11 +113,11 @@ module.exports = {
         if (!response.ok) throw new Error(`Maher image enhance returned HTTP ${response.status}`)
         const type = response.headers.get('content-type') || ''
         if (type.startsWith('image/')) {
-          await socket.sendMessage(jid, { image: Buffer.from(await response.arrayBuffer()), caption: 'White MD • Enhanced image' })
+          await socket.sendMessage(jid, { image: Buffer.from(await response.arrayBuffer()), caption: 'WhiteMD Beta • Enhanced image' })
         } else {
           const enhancedUrl = findUrl(await response.json())
           if (!enhancedUrl) throw new Error('Maher image enhance returned no image')
-          await socket.sendMessage(jid, { image: { url: enhancedUrl }, caption: 'White MD • Enhanced image' })
+          await socket.sendMessage(jid, { image: { url: enhancedUrl }, caption: 'WhiteMD Beta • Enhanced image' })
         }
       }
     } catch (error) {

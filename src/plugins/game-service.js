@@ -1,6 +1,7 @@
 'use strict'
 
 const { isOwner } = require('../lib/owner')
+const { sendButtons } = require('../lib/buttons')
 
 async function request(pathname, options = {}) {
   const base = String(process.env.GAME_API_URL || 'http://127.0.0.1:8787').replace(/\/$/, '')
@@ -18,14 +19,19 @@ module.exports = {
 
   async execute({ socket, jid, message, args, command, config, prefix }) {
     const reply = (text) => socket.sendMessage(jid, { text }, { quoted: message })
-    if (command === 'steamcmd' && !isOwner(message, jid, config?.ownerNumber)) return reply('Only the White MD owner can run SteamCMD.')
+    if (command === 'steamcmd' && !isOwner(message, jid, config?.ownerNumber)) return reply('Only the WhiteMD Beta owner can run SteamCMD.')
+    if (command === 'games' && !args.length) return sendButtons(socket, jid, {
+      text: '*WHITE MD · LIVE GAMES*\n\n🎴 Blackjack — live green card table with bets, Hit, Stand and Double down.\n🔤 Hangman — guess letters to finish the word.\n✊ Rock Paper Scissors — choose your move.\n\nBlackjack uses virtual coins only, with no cash value.',
+      buttons: [{ id: `${prefix}blackjack`, text: '🎴 Blackjack' }, { id: `${prefix}hangman start`, text: '🔤 Hangman' }, { id: `${prefix}rps`, text: '✊ Rock Paper Scissors' }],
+      list: { title: 'More games', rows: [{ id: `${prefix}games downloads`, title: 'Game downloads', description: 'Open the existing legal download catalogue' }] }
+    }, { quoted: message })
     try {
       if (command === 'games') {
-        const response = await request(`/api/games?q=${encodeURIComponent(args.join(' '))}`)
+        const response = await request(`/api/games?q=${encodeURIComponent(args[0] === 'downloads' ? args.slice(1).join(' ') : args.join(' '))}`)
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`)
         if (!data.games?.length) return reply('No games matched. The default catalogue contains SuperTuxKart; the owner can add legal downloads with GAMES_CATALOG_FILE.')
-        return reply(`*White MD Games*\n\n${data.games.map((game) => `• *${game.title}*\n  ${prefix}game ${game.id}`).join('\n\n')}`)
+        return reply(`*WhiteMD Beta Games*\n\n${data.games.map((game) => `• *${game.title}*\n  ${prefix}game ${game.id}`).join('\n\n')}\n\n🎴 Play live Blackjack with virtual coins: ${prefix}blackjack`)
       }
       if (command === 'game') {
         const id = String(args[0] || '').toLowerCase()

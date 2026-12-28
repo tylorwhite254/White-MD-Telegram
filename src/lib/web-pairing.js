@@ -105,7 +105,7 @@ function installWebPairing(app, hooks) {
   })
 
   app.get('/', (_req, res) => {
-    const botName = hooks.getStatus().botName || 'White MD'
+    const botName = hooks.getStatus().botName || 'WhiteMD Beta'
     res.type('html').send(`<!doctype html>
 <html lang="en">
 <head>

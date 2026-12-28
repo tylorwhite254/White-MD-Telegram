@@ -112,7 +112,7 @@ module.exports = {
       if (['guide', 'tutorial', 'howto', 'usagetip'].includes(command)) {
         await socket.sendMessage(jid, {
           text: [
-            '*White MD guide*',
+            '*WhiteMD Beta guide*',
             '',
             'Downloads: .play, .song, .ytmp3, .ytmp4, .spotify, .tiktok',
             'AI: .chatgpt, .ai-search, .aiv',
@@ -199,7 +199,7 @@ module.exports = {
       if (['kitsune', 'fox', 'foxgirl', 'kitsunepic', 'husbando', 'husbandopic', 'animeboy'].includes(command)) {
         const endpoint = command.startsWith('hus') || command === 'animeboy' ? 'husbando' : 'kitsune'
         const image = await animeImage(endpoint)
-        await socket.sendMessage(jid, { image: { url: image }, caption: endpoint === 'husbando' ? 'White MD • Husbando' : 'White MD • Kitsune' }, { quoted: message })
+        await socket.sendMessage(jid, { image: { url: image }, caption: endpoint === 'husbando' ? 'WhiteMD Beta • Husbando' : 'WhiteMD Beta • Kitsune' }, { quoted: message })
         return
       }
 

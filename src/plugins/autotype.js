@@ -21,7 +21,7 @@ module.exports = {
     config.setAutoType(enabled)
     await socket.sendMessage(jid, {
       text: enabled
-        ? 'Autotype is now ON. White MD will show typing presence for incoming messages.'
+        ? 'Autotype is now ON. WhiteMD Beta will show typing presence for incoming messages.'
         : 'Autotype is now OFF.'
     })
   }

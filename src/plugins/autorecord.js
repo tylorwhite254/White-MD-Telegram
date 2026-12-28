@@ -21,7 +21,7 @@ module.exports = {
     config.setAutoRecord(enabled)
     await socket.sendMessage(jid, {
       text: enabled
-        ? 'Autorecord is now ON. White MD will show recording presence for incoming messages.'
+        ? 'Autorecord is now ON. WhiteMD Beta will show recording presence for incoming messages.'
         : 'Autorecord is now OFF.'
     })
   }

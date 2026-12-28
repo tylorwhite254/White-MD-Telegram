@@ -29,7 +29,7 @@ module.exports = {
       }
 
       if (!imageUrl || !/^https?:\/\//i.test(imageUrl)) throw new Error('Anime image providers returned no image')
-      await socket.sendMessage(jid, { image: { url: imageUrl }, caption: `White MD • ${command}` })
+      await socket.sendMessage(jid, { image: { url: imageUrl }, caption: `WhiteMD Beta • ${command}` })
     } catch (error) {
       logger.error({ err: error, command }, 'Anime action failed')
       await socket.sendMessage(jid, { text: `Could not fetch a ${command} image right now.` })

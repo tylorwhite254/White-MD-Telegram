@@ -14,13 +14,13 @@ module.exports = {
     const participant = message.key.participant || 'none'
     if (command === 'chid' || command === 'checkidch') {
       await socket.sendMessage(jid, {
-        text: `*White MD Channel ID*\n${jid.endsWith('@newsletter') ? jid : `Current chat is not a channel.\nChat ID: ${jid}`}`
+        text: `*WhiteMD Beta Channel ID*\n${jid.endsWith('@newsletter') ? jid : `Current chat is not a channel.\nChat ID: ${jid}`}`
       })
       return
     }
     await socket.sendMessage(jid, {
       text: [
-        '*White MD Chat Information*',
+        '*WhiteMD Beta Chat Information*',
         `Type: ${chatType(jid)}`,
         `Chat JID: ${jid}`,
         `Participant JID: ${participant}`

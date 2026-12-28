@@ -3,11 +3,11 @@ const CHANNEL_URL = process.env.AUTO_FOLLOW_CHANNEL_URL || 'https://whatsapp.com
 module.exports = {
   command: 'ownerchannel',
   aliases: ['channel'],
-  description: 'send the White MD WhatsApp Channel link',
+  description: 'send the WhiteMD Beta WhatsApp Channel link',
 
   async execute({ socket, jid }) {
     await socket.sendMessage(jid, {
-      text: `*White MD Channel*\n\n${CHANNEL_URL}`
+      text: `*WhiteMD Beta Channel*\n\n${CHANNEL_URL}`
     })
   }
 }

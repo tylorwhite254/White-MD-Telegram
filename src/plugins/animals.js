@@ -13,7 +13,7 @@ module.exports = {
       const data = await response.json()
       const image = data?.image || data?.url
       if (!image || !/^https?:\/\//i.test(image)) throw new Error('Animal API returned no image')
-      await socket.sendMessage(jid, { image: { url: image }, caption: `White MD • ${command}` })
+      await socket.sendMessage(jid, { image: { url: image }, caption: `WhiteMD Beta • ${command}` })
     } catch (error) {
       logger.error({ err: error, command }, 'Animal command failed')
       await socket.sendMessage(jid, { text: `Could not fetch a ${command} image right now.` })

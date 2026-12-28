@@ -31,20 +31,20 @@ async function sendArchive({ socket, jid, message, filePath, fileName, caption }
 
 module.exports = {
   command: ['shareapi', 'plugin', 'sharewhitemd'],
-  description: 'owner-only API, plugin, or complete White MD source ZIP sharing',
+  description: 'owner-only API, plugin, or complete WhiteMD Beta source ZIP sharing',
 
   async execute({ socket, jid, message, command, config }) {
     if (!isOwner(message, jid, config?.ownerNumber)) {
-      await socket.sendMessage(jid, { text: 'Only the White MD owner can share API or plugin archives.' }, { quoted: message })
+      await socket.sendMessage(jid, { text: 'Only the WhiteMD Beta owner can share API or plugin archives.' }, { quoted: message })
       return
     }
 
     if (command === 'sharewhitemd') {
       let archive
       try {
-        await socket.sendMessage(jid, { text: 'Preparing the complete White MD source ZIP without login sessions, passwords, or downloaded data…' }, { quoted: message })
+        await socket.sendMessage(jid, { text: 'Preparing the complete WhiteMD Beta source ZIP without login sessions, passwords, or downloaded data…' }, { quoted: message })
         archive = await createBotArchive({ root: PROJECT_ROOT, customPluginDir: dataPath('custom-plugins') })
-        await sendArchive({ socket, jid, message, filePath: archive.path, fileName: 'White_MD_multisession.zip', caption: 'Complete White MD multi-session bot • sessions and secrets excluded • Tylor White' })
+        await sendArchive({ socket, jid, message, filePath: archive.path, fileName: 'White_MD_multisession.zip', caption: 'Complete WhiteMD Beta multi-session bot • sessions and secrets excluded • Tylor White' })
       } finally {
         if (archive?.path) fs.rmSync(archive.path, { force: true })
       }
@@ -58,7 +58,7 @@ module.exports = {
         message,
         filePath: API_ARCHIVE,
         fileName: 'White-MD-APIs.zip',
-        caption: 'White MD API catalog • Tylor White'
+        caption: 'WhiteMD Beta API catalog • Tylor White'
       })
       return
     }
@@ -69,7 +69,7 @@ module.exports = {
       message,
       filePath: PLUGIN_ARCHIVE,
       fileName: 'White-MD-Plugins.zip',
-      caption: 'White MD plugins • Tylor White'
+      caption: 'WhiteMD Beta plugins • Tylor White'
     })
   }
 }

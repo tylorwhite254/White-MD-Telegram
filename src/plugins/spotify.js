@@ -57,7 +57,7 @@ module.exports = {
         return
       }
 
-      const title = String(result.title || 'White MD audio').slice(0, 200)
+      const title = String(result.title || 'WhiteMD Beta audio').slice(0, 200)
       const artist = String(result.artist || '').slice(0, 100)
       const safeName = `${title}${artist ? ` - ${artist}` : ''}`
         .replace(/[^a-z0-9-_ ]/gi, '')
@@ -68,7 +68,7 @@ module.exports = {
         mimetype: 'audio/mpeg',
         fileName: `${safeName}.mp3`,
         ptt: false,
-        caption: `*${title}*${artist ? `\n${artist}` : ''}\n\nDownloaded by White MD`
+        caption: `*${title}*${artist ? `\n${artist}` : ''}\n\nDownloaded by WhiteMD Beta`
       })
     } catch (error) {
       logger.error({ err: error }, 'Spotify command failed')
@@ -81,13 +81,13 @@ module.exports = {
         const video = search.videos?.[0]
         if (!video) throw new Error('No YouTube match found for the Spotify track')
         const fallback = await downloadYouTube(video.url, { format: 'mp3', fallback: { title: metadata.title } })
-        const title = String(fallback.title || metadata.title || 'White MD audio').slice(0, 200)
+        const title = String(fallback.title || metadata.title || 'WhiteMD Beta audio').slice(0, 200)
         await socket.sendMessage(jid, {
           audio: { url: fallback.downloadUrl },
           mimetype: 'audio/mpeg',
           fileName: `${title.replace(/[^a-z0-9-_ ]/gi, '').trim() || 'white-md-audio'}.mp3`,
           ptt: false,
-          caption: `*${title}*\n\nDownloaded by White MD via ${fallback.provider}`
+          caption: `*${title}*\n\nDownloaded by WhiteMD Beta via ${fallback.provider}`
         })
       } catch (fallbackError) {
         logger.error({ err: fallbackError }, 'Spotify fallback failed')

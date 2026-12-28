@@ -28,7 +28,7 @@ module.exports = {
 
     if (command === 'runtime' || command === 'uptime') {
       const mem = process.memoryUsage().rss / 1024 / 1024
-      return reply(`⏱️ *${config.botName || 'White MD'}*\nUptime: ${fmt(process.uptime())}\nMemory: ${mem.toFixed(1)} MB\nNode: ${process.version}`)
+      return reply(`⏱️ *${config.botName || 'WhiteMD Beta'}*\nUptime: ${fmt(process.uptime())}\nMemory: ${mem.toFixed(1)} MB\nNode: ${process.version}`)
     }
     if (command === 'getpp') {
       const target = targetOf(message, args, jid) || sender

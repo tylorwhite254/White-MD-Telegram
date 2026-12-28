@@ -22,7 +22,7 @@ module.exports = {
       config.setPrefix(newPrefix)
       await socket.sendMessage(jid, {
         text: command === 'delprefix'
-          ? 'Custom prefix removed. White MD is using the default prefix: .'
+          ? 'Custom prefix removed. WhiteMD Beta is using the default prefix: .'
           : `Prefix changed to: ${newPrefix}\nFrom now on use ${newPrefix}menu and ${newPrefix}ping.`
       })
     } catch (error) {

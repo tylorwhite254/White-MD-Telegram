@@ -2,7 +2,7 @@
 
 // Rules that keep the bot online for weeks without anyone watching it.
 
-const MAX_RECONNECT_DELAY_MS = 60000
+const MAX_RECONNECT_DELAY_MS = 30000
 
 /**
  * How long to wait before reconnect number `attempt` (0 = first try after a drop).
@@ -12,9 +12,11 @@ const MAX_RECONNECT_DELAY_MS = 60000
 function reconnectDelay(attempt = 0, { conflict = false, restartRequired = false } = {}) {
   // WhatsApp asks for an immediate restart right after a pairing code is accepted.
   if (restartRequired) return 500
-  const base = conflict ? 8000 : 3000
-  const step = Math.max(0, Math.min(Number(attempt) || 0, 6))
-  return Math.min(base * 2 ** step, MAX_RECONNECT_DELAY_MS)
+  if (conflict) return Math.min(8000 * 2 ** Math.max(0, Math.min(Number(attempt) || 0, 3)), MAX_RECONNECT_DELAY_MS)
+  // First three drops come back within a second; only a long outage slows down.
+  const n = Math.max(0, Number(attempt) || 0)
+  if (n < 3) return 1000
+  return Math.min(2000 * 2 ** Math.min(n - 3, 5), MAX_RECONNECT_DELAY_MS)
 }
 
 /**
@@ -28,4 +30,17 @@ function watchdogAction({ linked, online, offlineMs, sinceLastForceMs, forceAfte
   return 'ok'
 }
 
-module.exports = { reconnectDelay, watchdogAction, MAX_RECONNECT_DELAY_MS }
+const CONFLICT_PAUSE_MS = 5 * 60000
+
+/**
+ * How long to wait after WhatsApp closed the connection because the same login is
+ * open somewhere else. Reconnecting straight away only knocks the other copy off,
+ * which then knocks this one off again, so after a few tries the wait gets long.
+ */
+function conflictDelay(count = 1) {
+  const n = Math.max(1, Number(count) || 1)
+  if (n >= 4) return CONFLICT_PAUSE_MS
+  return Math.min(8000 * 2 ** (n - 1), MAX_RECONNECT_DELAY_MS)
+}
+
+module.exports = { reconnectDelay, watchdogAction, conflictDelay, MAX_RECONNECT_DELAY_MS, CONFLICT_PAUSE_MS }

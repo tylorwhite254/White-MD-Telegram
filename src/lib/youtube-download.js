@@ -11,7 +11,7 @@ const QASIM_KEY = process.env.MEGA_PLAY_API_KEY || 'qasim-dev'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function cleanTitle(value, fallback = 'White MD download') {
+function cleanTitle(value, fallback = 'WhiteMD Beta download') {
   return String(value || fallback).replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || fallback
 }
 
@@ -21,7 +21,7 @@ function normalize(value, fallback = {}) {
   if (typeof downloadUrl !== 'string' || !/^https?:\/\//i.test(downloadUrl)) return null
   return {
     downloadUrl,
-    title: data?.title || fallback.title || 'White MD download',
+    title: data?.title || fallback.title || 'WhiteMD Beta download',
     thumbnail: data?.thumbnail || data?.thumbnail_url || fallback.thumbnail,
   }
 }

@@ -18,10 +18,10 @@ const { resolvePublicPort, resolvePublicBase } = require('../src/lib/hosting')
 
 function tempDir() { return fs.mkdtempSync(path.join(os.tmpdir(), 'white-md-new-test-')) }
 
-test('Pterodactyl egg starts the multi-session manager and preserves panel data', () => {
+test('Pterodactyl egg starts supervised Telegram mode and preserves panel data', () => {
   const egg = JSON.parse(fs.readFileSync(path.join(ROOT, 'egg-white-md.json'), 'utf8'))
   assert.equal(egg.meta.version, 'PTDL_v2')
-  assert.match(egg.startup, /npm start/)
+  assert.match(egg.startup, /node src\/start.js/)
   assert.deepEqual(egg.config.startup.includes('WHITE_MD_READY'), true)
   const variables = new Map(egg.variables.map((variable) => [variable.env_variable, variable.default_value]))
   assert.equal(variables.get('DATA_DIR'), '/home/container/data')
@@ -72,7 +72,8 @@ test('addfunc is blocked for non-owners', async () => {
     message: { key: { participant: '254700000001@s.whatsapp.net' } },
     args: ['hello'], command: 'addfunc', config: { ownerNumber: '254700000000' }
   })
-  assert.equal(replies[0], 'Only the White MD owner can install functions.')
+  assert.equal(replies.length, 1)
+  assert.match(replies[0], /Only the WhiteMD Beta owner can install/)
 })
 
 test('shared source ZIP excludes sessions and secrets and includes custom functions', async (t) => {

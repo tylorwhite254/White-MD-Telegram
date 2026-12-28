@@ -84,7 +84,8 @@ function writeJsonAtomic(filePath, data) {
     }
   }
 
-  fs.writeFileSync(tmpPath, serialized, 'utf8')
+  const fd = fs.openSync(tmpPath, 'w', 0o600)
+  try { fs.writeFileSync(fd, serialized, 'utf8'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   fs.renameSync(tmpPath, filePath)
 }
 

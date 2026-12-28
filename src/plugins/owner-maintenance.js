@@ -39,7 +39,7 @@ async function update({ socket, jid, message, config }) {
   const projectDir = process.cwd()
   if (!fs.existsSync(path.join(projectDir, '.git'))) {
     await socket.sendMessage(jid, {
-      text: 'Automatic update is unavailable in this deployment because it was started from a ZIP instead of a Git checkout. Install White MD from the GitHub repository to enable .update.'
+      text: 'Automatic update is unavailable in this deployment because it was started from a ZIP instead of a Git checkout. Install WhiteMD Beta from the GitHub repository to enable .update.'
     }, { quoted: message })
     return
   }
@@ -54,19 +54,19 @@ async function update({ socket, jid, message, config }) {
     const dirty = (await run('git', ['status', '--porcelain', '--untracked-files=no'], { timeout: 15000 })).stdout
     if (dirty) throw new Error('local tracked changes detected; update stopped to protect local edits')
 
-    await socket.sendMessage(jid, { text: `White MD update started from origin/${branch}.` }, { quoted: message })
+    await socket.sendMessage(jid, { text: `WhiteMD Beta update started from origin/${branch}.` }, { quoted: message })
     await run('git', ['fetch', '--prune', 'origin', branch])
     const result = await run('git', ['merge', '--ff-only', `origin/${branch}`])
     if (process.env.UPDATE_INSTALL_DEPS !== 'false') {
       await run('npm', ['install', '--omit=dev'], { timeout: 180000 })
     }
     await socket.sendMessage(jid, {
-      text: `White MD updated successfully${result.stdout ? `:\n${result.stdout.slice(-1000)}` : '.'}\nRestarting now so the new plugins load.`
+      text: `WhiteMD Beta updated successfully${result.stdout ? `:\n${result.stdout.slice(-1000)}` : '.'}\nRestarting now so the new plugins load.`
     }, { quoted: message })
     scheduleExit()
   } catch (error) {
     const detail = String(error.stderr || error.message || 'unknown update error').trim().slice(-1200)
-    await socket.sendMessage(jid, { text: `White MD update stopped safely:\n${detail}` }, { quoted: message })
+    await socket.sendMessage(jid, { text: `WhiteMD Beta update stopped safely:\n${detail}` }, { quoted: message })
   }
 }
 
@@ -77,12 +77,12 @@ module.exports = {
   async execute(context) {
     const { socket, jid, message, command, config } = context
     if (!ownerAllowed(message, jid, config?.ownerNumber)) {
-      await socket.sendMessage(jid, { text: 'Only the White MD owner can update or restart the bot.' }, { quoted: message })
+      await socket.sendMessage(jid, { text: 'Only the WhiteMD Beta owner can update or restart the bot.' }, { quoted: message })
       return
     }
     if (command === 'restart') {
       await socket.sendMessage(jid, {
-        text: 'White MD is restarting. This requires Pterodactyl, PM2, Render, Heroku, Docker, or another supervisor configured to restart the process.'
+        text: 'WhiteMD Beta is restarting. This requires Pterodactyl, PM2, Render, Heroku, Docker, or another supervisor configured to restart the process.'
       }, { quoted: message })
       scheduleExit()
       return

@@ -9,6 +9,10 @@ This document lists the external providers currently used by White MD. It intent
 | OpenAI-compatible chat | `https://api.openai.com/v1/chat/completions` | `OPENAI_API_KEY`, optional `OPENAI_API_URL` or `OPENAI_API_BASE`, `OPENAI_MODEL` |
 | OpenRouter | `https://openrouter.ai/api/v1/chat/completions` | `AI_PROVIDERS=openrouter`, `OPENROUTER_API_KEY`, `OPENROUTER_MODEL`, optional `OPENROUTER_API_URL` |
 | xAI Grok | `https://api.x.ai/v1/chat/completions` | `AI_PROVIDERS=xai`, `XAI_API_KEY`, `XAI_MODEL`, optional `XAI_API_URL` |
+| NeoXR anime image generator | `https://api.neoxr.eu/api/ai-anime` | `.anime-gen`; set `NEOXR_API_KEY` |
+| NeoXR styled image generator | `https://api.neoxr.eu/api/stablediff` | `.txt2img`; set `NEOXR_API_KEY` |
+| Firefly text-to-image | `https://firefly.maiku.my.id/api/deepai` | `.text2img`; set `FIREFLY_API_KEY` |
+| YuuLabs Flux image generator | `https://api.yuulabs.web.id/api/ai/flux-img` | `.bananagen2`; public endpoint, availability varies |
 | DavidCyril GPT-3 | `https://api.davidcyriltech.my.id/ai/gpt3?text=` | `AI_PROVIDERS=david-gpt3` |
 | DavidCyril GPT-4o mini | `https://api.davidcyriltech.my.id/ai/gpt4omini?text=` | `AI_PROVIDERS=david-gpt4omini` |
 | DavidCyril chatbot | `https://api.davidcyriltech.my.id/ai/chatbot?query=` | `AI_PROVIDERS=david-chatbot` |
@@ -44,6 +48,7 @@ Use comma-separated provider names in `AI_PROVIDERS` to configure fallback order
 
 | Feature | Provider or endpoint | Configuration |
 |---|---|---|
+| Fruatre API | `https://api.fruatre.my.id/api/` | `.fruatre list` shows the routes; pass required query/body fields as a JSON object |
 | Wikipedia | Wikipedia API | No key |
 | GitHub profile/search | GitHub public API | No key for basic requests; rate limits apply |
 | Weather | Configured weather provider | Set the provider key if required |

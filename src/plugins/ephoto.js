@@ -112,7 +112,7 @@ module.exports = {
     }
     try {
       const imageUrl = await createEffect(EFFECTS[command], text.slice(0, 120))
-      await socket.sendMessage(jid, { image: { url: imageUrl }, caption: `White MD • ${command}` }, { quoted: message })
+      await socket.sendMessage(jid, { image: { url: imageUrl }, caption: `WhiteMD Beta • ${command}` }, { quoted: message })
     } catch (error) {
       logger.error({ err: error, command }, 'ePhoto command failed')
       await socket.sendMessage(jid, { text: `The .${command} effect is unavailable right now. ePhoto360 may be rate-limiting requests.` }, { quoted: message })

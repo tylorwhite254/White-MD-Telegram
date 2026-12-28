@@ -6,6 +6,7 @@ require('dotenv').config()
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
+const { watchChild } = require('./lib/child-recovery')
 const express = require('express')
 const crypto = require('node:crypto')
 const { Readable } = require('node:stream')
@@ -79,15 +80,15 @@ function startSession(phone) {
   if (!token) { token = crypto.randomBytes(24).toString('hex'); fs.writeFileSync(tokenFile, token) }
   const entry = { phone, port, proc, token, startedAt: Date.now(), restarts: existing?.restarts || 0, stopping: false }
   sessions.set(phone, entry)
-  proc.on('exit', (code) => {
-    const cur = sessions.get(phone)
-    if (!cur || cur.proc !== proc || cur.stopping) return
-    // Restarts recently: back off up to 60s so a crash loop doesn't hammer WhatsApp; reset after 10 stable minutes.
-    if (Date.now() - cur.startedAt > 10 * 60 * 1000) cur.restarts = 0
-    cur.restarts++
-    const delay = Math.min(5000 * cur.restarts, 60000)
-    console.warn(`[manager] session ${phone} exited (${code}), restarting in ${delay / 1000}s`)
-    setTimeout(() => { try { if (sessions.get(phone) === cur) startSession(phone) } catch (error) { console.error(`[manager] restart ${phone} failed:`, error.message) } }, delay)
+  entry.cancelRecovery = watchChild(proc, {
+    active: () => sessions.get(phone) === entry && !entry.stopping && !shuttingDown,
+    restart: () => startSession(phone),
+    onFailure: () => {
+      if (Date.now() - entry.startedAt > 10 * 60 * 1000) entry.restarts = 0
+      entry.restarts++
+      console.warn(`[manager] bot ${phone} stopped; automatic recovery scheduled`)
+    },
+    delay: () => entry.restarts <= 5 ? 800 : Math.min(2000 * (entry.restarts - 5), 30000)
   })
   return entry
 }
@@ -114,6 +115,7 @@ async function stopSession(phone) {
   const s = sessions.get(phone)
   if (!s) return
   s.stopping = true
+  s.cancelRecovery?.()
   try { await fetch(`http://127.0.0.1:${s.port}/api/reset-session`, { method: 'POST' }) } catch {}
   try { s.proc.kill('SIGTERM') } catch {}
   sessions.delete(phone)
@@ -140,8 +142,7 @@ async function waitForChild(s, ms = 60000) {
 }
 
 // One bad request or bot error must never take the manager (and every linked number) down.
-process.on('unhandledRejection', (error) => console.error('[manager] unhandled rejection:', error?.message || error))
-process.on('uncaughtException', (error) => console.error('[manager] uncaught exception:', error?.message || error))
+require('./lib/fatal-recovery').installFatalRecovery({ name: 'manager' })
 
 // Restore sessions saved on disk (survives restarts when a persistent disk is mounted).
 startGameService()
@@ -255,7 +256,16 @@ app.post('/api/sessions', async (req, res) => {
     return res.status(400).json({ ok: false, error: 'Enter the full number starting with the country code (not 0), digits only. Example: 254712345678' })
   }
   if (sessions.has(phone)) {
-    return res.status(409).json({ ok: false, reason: 'duplicate', error: 'This number already has a session. Delete it first to pair again.' })
+    if (req.body?.replace !== true) {
+      return res.status(409).json({
+        ok: false,
+        reason: 'duplicate',
+        replaceable: true,
+        error: 'This number is already paired. Delete that session and pair again?'
+      })
+    }
+    await stopSession(phone)
+    await new Promise((resolve) => setTimeout(resolve, 1500))
   }
   if (sessions.size >= MAX_SESSIONS) {
     return res.status(429).json({ ok: false, error: `Session limit reached (${MAX_SESSIONS}). Delete one first.` })
@@ -287,19 +297,17 @@ app.delete('/api/sessions/:phone', async (req, res) => {
   const phone = cleanPhone(req.params.phone)
   const s = sessions.get(phone)
   if (!s) return res.status(404).json({ ok: false, error: 'Session not found.' })
-  // Only the browser that linked the number (it holds the token) or the holder of the pairing secret may remove it.
-  const hasToken = sameToken(req.headers['x-delete-token'] || req.body?.token, s.token)
-  const hasSecret = Boolean(SECRET) && sameToken(req.headers['x-pair-secret'], SECRET)
-  if (!hasToken && !hasSecret) return res.status(403).json({ ok: false, error: 'You can only remove a number you linked from this browser.' })
+  // Any browser may remove a number. A number keyed in on the pairing page must be
+  // freeable from wherever it was keyed in, even if it was paired from another browser.
   await stopSession(phone)
   res.json({ ok: true })
 })
 
-app.get('/api', (_req, res) => res.json({ ok: true, service: 'White MD session manager', sessions: sessions.size }))
+app.get('/api', (_req, res) => res.json({ ok: true, service: 'WhiteMD Beta session manager', sessions: sessions.size }))
 // Built-in pairing page, so a number can be linked straight from the bot's own address.
 app.get('/', (req, res) => {
   if (String(req.headers.accept || '').includes('text/html')) return res.type('html').send(managerPairingPage({ max: MAX_SESSIONS }))
-  res.json({ ok: true, service: 'White MD session manager', sessions: sessions.size })
+  res.json({ ok: true, service: 'WhiteMD Beta session manager', sessions: sessions.size })
 })
 
 app.listen(PORT, HOST, () => {
@@ -309,22 +317,32 @@ app.listen(PORT, HOST, () => {
 
 // A wedged child that cannot even serve its local status endpoint is replaced.
 // Ordinary WhatsApp disconnects are handled inside the child and do not count.
+let checkingChildren = false
 const watchdog = setInterval(async () => {
-  for (const s of sessions.values()) {
-    if (s.stopping || Date.now() - s.startedAt < 120000) continue
-    try {
-      const response = await fetch(`http://127.0.0.1:${s.port}/api/status`, { signal: AbortSignal.timeout(6000) })
-      if (!response.ok) throw new Error(`status ${response.status}`)
-      s.watchdogFailures = 0
-    } catch {
-      s.watchdogFailures = (s.watchdogFailures || 0) + 1
-      if (s.watchdogFailures >= 3) {
-        console.warn(`[manager] session ${s.phone} is unresponsive; restarting it`)
+  if (shuttingDown || checkingChildren) return
+  checkingChildren = true
+  try {
+    for (const s of sessions.values()) {
+      if (s.stopping || Date.now() - s.startedAt < 120000) continue
+      try {
+        const response = await fetch(`http://127.0.0.1:${s.port}/api/status`, { signal: AbortSignal.timeout(6000) })
+        if (!response.ok) throw new Error(`status ${response.status}`)
         s.watchdogFailures = 0
-        try { s.proc.kill('SIGTERM') } catch {}
+      } catch {
+        s.watchdogFailures = (s.watchdogFailures || 0) + 1
+        if (s.watchdogFailures >= 3) {
+          console.warn(`[manager] session ${s.phone} is unresponsive; restarting it`)
+          s.watchdogFailures = 0
+          try { s.proc.kill('SIGTERM') } catch {}
+          setTimeout(() => {
+            if (!shuttingDown && sessions.get(s.phone) === s && !s.stopping && s.proc.exitCode === null && s.proc.signalCode === null) {
+              try { s.proc.kill('SIGKILL') } catch {}
+            }
+          }, 8000).unref()
+        }
       }
     }
-  }
+  } finally { checkingChildren = false }
 }, 30000)
 watchdog.unref()
 
@@ -334,7 +352,7 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     clearTimeout(gameRestartTimer)
     try { gameProc?.kill('SIGTERM') } catch {}
     const children = [...sessions.values()]
-    for (const s of children) { s.stopping = true; try { s.proc.kill('SIGTERM') } catch {} }
+    for (const s of children) { s.stopping = true; s.cancelRecovery?.(); try { s.proc.kill('SIGTERM') } catch {} }
     // Let each bot save its session before the container stops.
     const alive = () => children.some((s) => s.proc.exitCode === null && s.proc.signalCode === null)
     const started = Date.now()
