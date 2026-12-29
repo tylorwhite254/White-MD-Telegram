@@ -27,7 +27,8 @@ module.exports = {
     const apiKey = String(process.env.FIREFLY_API_KEY || '').trim()
     if (!apiKey) {
       return socket.sendMessage(jid, {
-        text: 'Text-to-image is not configured. Set FIREFLY_API_KEY in your hosting environment.'
+        image: { url: require('../lib/ai-providers').freeImageUrl(prompt) },
+        caption: `Generated image\nPrompt: ${prompt.slice(0, 800)}`
       }, { quoted: message })
     }
 

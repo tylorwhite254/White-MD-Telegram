@@ -17,6 +17,7 @@ const { pack, unpack } = require('./lib/session-backup')
 const { decodeSessions, encodeSessions } = require('./lib/telegram-session-archive')
 const { numberProblem } = require('./lib/pairing')
 const { resolvePublicPort } = require('./lib/hosting')
+const { sessionCapacity, staggerDelayMs, childRestartDelayMs } = require('./lib/session-capacity')
 
 if (!tg.enabled()) {
   console.error('[telegram] TELEGRAM_BOT_TOKEN is missing or invalid. Get it from @BotFather and set it in the Startup tab / .env.')
@@ -32,10 +33,14 @@ const HOST = process.env.HOST || '0.0.0.0'
 const ROOT = path.resolve(__dirname, '..')
 const BASE_DATA = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'))
 const SESSIONS_DIR = path.join(BASE_DATA, 'sessions')
-// As many bots as the server's memory allows (about 130 MB each) unless MAX_SESSIONS is set.
-const MAX_SESSIONS = Number(process.env.MAX_SESSIONS) > 0
-  ? Number(process.env.MAX_SESSIONS)
-  : Math.max(5, Math.floor((require('os').totalmem() * 0.85) / (130 * 1024 * 1024)))
+// As many bots as the server's memory allows unless MAX_SESSIONS is set.
+// Uses the container limit when present (Pterodactyl RAM is not host RAM)
+// and budgets ~200 MB per session plus a manager/OS reserve.
+const CAPACITY = sessionCapacity()
+const MAX_SESSIONS = CAPACITY.maxSessions
+console.log(`[telegram] session capacity: ${MAX_SESSIONS} bot(s) (${CAPACITY.limitMb} MB ${CAPACITY.containerLimited ? 'container' : 'host'} RAM, ${CAPACITY.perSessionMb} MB/session, ${CAPACITY.reserveMb} MB reserve${CAPACITY.explicit ? ', MAX_SESSIONS set explicitly' : ''})`)
+const SESSION_START_INTERVAL_MS = Number(process.env.SESSION_START_INTERVAL_MS ?? 2000)
+const MAX_CONCURRENT_PAIRINGS = Math.max(1, Number(process.env.MAX_CONCURRENT_PAIRINGS || 3))
 const BASE_CHILD_PORT = Number(process.env.SESSION_BASE_PORT || 4100)
 const SESSION_CHECK_INTERVAL = Number(process.env.TELEGRAM_SESSION_CHECK_INTERVAL_MS || process.env.TELEGRAM_BACKUP_INTERVAL_MS || 5 * 60 * 1000)
 const BOT_NAME = process.env.BOT_NAME || 'WhiteMD Beta'
@@ -229,9 +234,32 @@ function startSession(phone) {
       entry.restarts++
       console.warn(`[telegram] bot ${phone} stopped; automatic recovery scheduled`)
     },
-    delay: () => entry.restarts <= 5 ? 800 : Math.min(2000 * (entry.restarts - 5), 30000)
+    delay: () => childRestartDelayMs(entry.restarts, phone)
   })
   return entry
+}
+
+// Bulk (re)starts are spaced out so a manager restart does not reconnect
+// every number to WhatsApp in the same second (throttling / 440 storms).
+let nextStartAt = 0
+const queuedStarts = new Set()
+function startSessionStaggered(phone) {
+  if (procs.has(phone) || queuedStarts.has(phone) || shuttingDown) return null
+  queuedStarts.add(phone)
+  const now = Date.now()
+  const delay = Math.max(0, nextStartAt - now)
+  nextStartAt = Math.max(now, nextStartAt) + SESSION_START_INTERVAL_MS
+  if (delay === 0) { queuedStarts.delete(phone); const s = startSession(phone); s.everConnected = true; return s }
+  const timer = setTimeout(() => {
+    queuedStarts.delete(phone)
+    if (shuttingDown || procs.has(phone)) return
+    const rec = db.sessions[phone]
+    if (!rec || rec.pending || db.restrictedPhones.includes(phone)) return
+    if (!hasCreds(path.join(SESSIONS_DIR, phone))) return
+    const s = startSession(phone); s.everConnected = true
+  }, delay)
+  timer.unref?.()
+  return null
 }
 
 async function stopSession(phone, { wipe = true } = {}) {
@@ -287,7 +315,8 @@ async function handlePair(msg, phoneArg) {
     if (rec && String(rec.owner) !== uid) return send(chat, '❌ This number is already paired by someone else.')
   }
   if (pairingNow.has(phone)) return send(chat, '⏳ A code for this number is already being made. Wait a moment.')
-  if (!db.sessions[phone] && Object.keys(db.sessions).length >= MAX_SESSIONS) return send(chat, `❌ The server is full (${MAX_SESSIONS} bots). Try later.`)
+  if (pairingNow.size >= MAX_CONCURRENT_PAIRINGS) return send(chat, '⏳ Many people are pairing right now. Wait a minute and try again.')
+  if (!db.sessions[phone] && Object.keys(db.sessions).length >= MAX_SESSIONS) return send(chat, `❌ The server is full (${MAX_SESSIONS} bots, its memory limit). Try later or ask the admin to upgrade RAM / raise MAX_SESSIONS.`)
 
   pairingNow.add(phone)
   const wait = await send(chat, `⏳ Getting a pairing code for <code>+${phone}</code>…`)
@@ -593,7 +622,7 @@ async function handleCommand(msg) {
         let started = 0
         for (const [phone, rec] of Object.entries(db.sessions)) {
           if (rec.pending || db.restrictedPhones.includes(phone) || procs.has(phone) || !hasCreds(path.join(SESSIONS_DIR, phone))) continue
-          startSession(phone)
+          startSessionStaggered(phone)
           started++
         }
         return send(chat, `♻️ Restored ${restored.length} session file(s) and started ${started} bot(s).`)
@@ -674,7 +703,7 @@ require('./lib/fatal-recovery').installFatalRecovery({ name: 'telegram' })
 ;(async () => {
   for (const [phone, rec] of Object.entries(db.sessions)) {
     if (!rec.pending && !db.restrictedPhones.includes(phone) && hasCreds(path.join(SESSIONS_DIR, phone))) {
-      const s = startSession(phone); s.everConnected = true
+      startSessionStaggered(phone)
     }
   }
   const me = await tg.call('getMe').catch((e) => { console.error('[telegram] Telegram unavailable; local WhatsApp sessions will still start:', e.message); return null })
@@ -684,17 +713,17 @@ require('./lib/fatal-recovery').installFatalRecovery({ name: 'telegram' })
   for (const [phone, rec] of Object.entries(db.sessions)) {
     if (rec.pending) { delete db.sessions[phone]; continue }
     if (db.restrictedPhones.includes(phone)) continue
-    if (!procs.has(phone) && hasCreds(path.join(SESSIONS_DIR, phone))) { const s = startSession(phone); s.everConnected = true }
+    if (!procs.has(phone) && hasCreds(path.join(SESSIONS_DIR, phone))) { startSessionStaggered(phone) }
   }
   saveLocalIndex()
   await restoreAll()
   for (const [phone, rec] of Object.entries(db.sessions)) {
     if (!rec.pending && !db.restrictedPhones.includes(phone) && !procs.has(phone) && hasCreds(path.join(SESSIONS_DIR, phone))) {
-      const s = startSession(phone); s.everConnected = true
+      startSessionStaggered(phone)
     }
   }
-  const count = procs.size
-  if (count) await notifyAdmins(`♻️ ${esc(BOT_NAME)} restarted: ${count} bot(s) brought back online.`)
+  const count = procs.size + queuedStarts.size
+  if (count) await notifyAdmins(`♻️ ${esc(BOT_NAME)} restarted: ${count} bot(s) starting (staggered to avoid WhatsApp throttling).`)
   void poll()
 })()
 
@@ -718,11 +747,19 @@ const childWatchdog = setInterval(async () => {
   if (shuttingDown || checkingChildren) return
   checkingChildren = true
   try {
-    await Promise.all([...procs.values()].map(async (s) => {
+    await Promise.all([...procs.values()].map(async (s, i) => {
+      if (i) await sleep(Math.min(i * 60, 3000))
       if (s.stopping || s.proc.exitCode !== null || s.proc.signalCode !== null || Date.now() - s.startedAt < 120000) return
       try {
         const status = await childJson(s, '/api/status')
         if (status.status !== 200) throw new Error('Unhealthy child')
+        if (status.body?.connected) s.everConnected = true
+        // A zombie socket keeps HTTP up while delivering no messages, so
+        // status 200 is not health. Disconnected-after-connected, or no
+        // incoming message for 50+ minutes, counts as unresponsive.
+        const zombie = s.everConnected && ((status.body?.connected === false && Number(status.body?.lastEventSecondsAgo) > 180) ||
+          (status.body?.connected && Number(status.body?.lastMessageSecondsAgo) > 50 * 60))
+        if (zombie) throw new Error(`zombie socket connected=${status.body?.connected} lastMessageSecondsAgo=${status.body?.lastMessageSecondsAgo}`)
         s.watchdogFailures = 0
       } catch {
         s.watchdogFailures = (s.watchdogFailures || 0) + 1
@@ -753,7 +790,9 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
     saveLocalIndex()
     const children = [...procs.values()]
     for (const s of children) { s.stopping = true; s.cancelRecovery?.(); try { s.proc.kill('SIGTERM') } catch {} }
-    await sleep(2500)
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline && children.some((s) => s.proc.exitCode === null && s.proc.signalCode === null)) await sleep(250)
+    for (const s of children) if (s.proc.exitCode === null && s.proc.signalCode === null) { try { s.proc.kill('SIGKILL') } catch {} }
     // Persist the index; session documents are uploaded only when an admin requests a backup.
     await Promise.race([
       (async () => { clearTimeout(indexTimer); await saveIndex() })(),

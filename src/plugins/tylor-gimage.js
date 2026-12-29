@@ -17,12 +17,24 @@ exports.default = {
             return await sock.sendMessage(chatId, { text: 'Please provide a search query.\nExample: .gimage Pakistan' }, { quoted: message });
         }
         try {
-            const apiUrl = `https://discardapi.dpdns.org/api/dl/gimage?apikey=guru&query=${encodeURIComponent(query)}`;
-            const { data } = await axios_1.default.get(apiUrl, { timeout: 10000 });
-            if (!data?.status || !data.imageUrls?.length) {
+            let imageUrls = [];
+            try {
+                const apiUrl = `https://discardapi.dpdns.org/api/dl/gimage?apikey=guru&query=${encodeURIComponent(query)}`;
+                const { data } = await axios_1.default.get(apiUrl, { timeout: 10000 });
+                if (data?.status && data.imageUrls?.length) imageUrls = data.imageUrls;
+            } catch {}
+            if (!imageUrls.length) {
+                const wiki = await axios_1.default.get('https://commons.wikimedia.org/w/api.php', {
+                    timeout: 15000,
+                    headers: { 'User-Agent': 'WhiteMD/1.0 (WhatsApp bot)' },
+                    params: { action: 'query', generator: 'search', gsrsearch: `filetype:bitmap ${query}`, gsrnamespace: 6, gsrlimit: 4, prop: 'imageinfo', iiprop: 'url', iiurlwidth: 1024, format: 'json' }
+                });
+                imageUrls = Object.values(wiki.data?.query?.pages || {}).map((page) => page.imageinfo?.[0]?.thumburl || page.imageinfo?.[0]?.url).filter(Boolean);
+            }
+            if (!imageUrls.length) {
                 return await sock.sendMessage(chatId, { text: '❌ No images found for this query.' }, { quoted: message });
             }
-            const imagesToSend = data.imageUrls.slice(0, 4);
+            const imagesToSend = imageUrls.slice(0, 4);
             for (let i = 0; i < imagesToSend.length; i++) {
                 const imgUrl = imagesToSend[i];
                 await sock.sendMessage(chatId, { image: { url: imgUrl }, caption: `🖼️ *Google Image ${i + 1}*` }, { quoted: message });

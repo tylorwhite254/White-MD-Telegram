@@ -151,12 +151,12 @@
     },
     {
       "name": "Maximum Sessions",
-      "description": "Maximum simultaneous WhatsApp numbers; each number runs in its own process.",
+      "description": "Maximum simultaneous WhatsApp numbers (each runs in its own process, ~200 MB RAM). Leave empty to auto-size from server RAM.",
       "env_variable": "MAX_SESSIONS",
-      "default_value": "10",
+      "default_value": "",
       "user_viewable": true,
       "user_editable": true,
-      "rules": "required|integer|min:1|max:50",
+      "rules": "nullable|integer|min:0|max:500",
       "field_type": "text"
     },
     {

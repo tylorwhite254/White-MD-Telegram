@@ -44,7 +44,8 @@ module.exports = {
     }
     if (!API_KEY) {
       await socket.sendMessage(jid, {
-        text: 'WaveSpeedAI FLUX is not configured. Add WAVESPEED_API_KEY in the hosting panel environment variables.'
+        image: { url: require('../lib/ai-providers').freeImageUrl(prompt) },
+        caption: `Generated image\nPrompt: ${prompt.slice(0, 800)}`
       }, { quoted: message })
       return
     }

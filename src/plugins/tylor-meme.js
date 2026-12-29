@@ -9,15 +9,14 @@ exports.default = {
     async handler(sock, message, args, context) {
         const chatId = context.chatId || message.key.remoteJid;
         try {
-            const res = await fetch('https://shizoapi.onrender.com/api/memes/cheems?apikey=shizo');
+            const res = await fetch('https://meme-api.com/gimme', { signal: AbortSignal.timeout(20000) });
             if (!res.ok)
                 throw new Error(`API request failed with status ${res.status}`);
-            const contentType = res.headers.get('content-type');
-            if (contentType && contentType.includes('image')) {
-                const imageBuffer = Buffer.from(await res.arrayBuffer());
+            const data = await res.json();
+            if (data?.url) {
                 await sock.sendMessage(chatId, {
-                    image: imageBuffer,
-                    caption: "🐕 > Here's your cheems meme!",
+                    image: { url: data.url },
+                    caption: `😂 ${data.title || "Here's your meme!"}`,
                 }, { quoted: message });
             }
             else {

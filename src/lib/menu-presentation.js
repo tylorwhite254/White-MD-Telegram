@@ -2,6 +2,16 @@
 const os = require('node:os')
 const MENU_STYLES = { 1: 'buttons', 2: 'list', 3: 'number', 4: 'iphone' }
 const MENU_STYLE_NAMES = { buttons: 'Buttons', list: 'List', number: 'Reply with number', iphone: 'iPhone · Photo & categories' }
+/**
+ * What .menustyle should do. Never 'silent': a non-owner gets an explanation
+ * (total silence looked exactly like a broken command), the owner with no or
+ * an unknown argument gets the picker, a valid pick sets the style.
+ */
+function menustyleDecision({ isOwner = false, arg = '' } = {}) {
+  if (!isOwner) return { action: 'deny', style: null }
+  const style = resolveMenuStyle(arg)
+  return style ? { action: 'set', style } : { action: 'picker', style: null }
+}
 function resolveMenuStyle(value) {
   const key = String(value || '').trim().toLowerCase()
   return Object.hasOwn(MENU_STYLES, key) ? MENU_STYLES[key] : (Object.hasOwn(MENU_STYLE_NAMES, key) ? key : null)
@@ -27,6 +37,45 @@ function collectMenuStats({ menuConfig, requester, prefix, mode, version, comman
 function statsHeader(stats) {
   return Object.entries(stats).map(([label, value]) => `│ *${label}:* ${value}`).join('\n') + '\n╰──────────────'
 }
+// Reference-style list menu (the forwarded catalog card in the screenshots), rebuilt with
+// this bot's own name, owner, prefix, version and categories. The picture, the verified
+// order-card quote and the "See all options" pick-list are added by the sender in index.js.
+function referenceListMenu({ name, ownerName, prefix, version, library, categories = [], total, intro = '' }) {
+  const rows = categories.filter((category) => category && category.label && category.count > 0)
+  const commandTotal = Number.isInteger(total) ? total : rows.reduce((sum, category) => sum + category.count, 0)
+  const lines = [
+    `*${name}*`,
+    '',
+    '▢ ./Informação',
+    '│',
+    `├─ ▢ Author: ${ownerName}`,
+    `├─ ▢ Prefix: ${prefix}`,
+    `├─ ▢ Action: ${name}`,
+    `├─ ▢ Version: ${version}`,
+    `├─ ▢ Commands: ${commandTotal}`,
+    '├─ ▢ Type: ( CommonJs )',
+    `├─ ▢ Library: ${String(library || 'Baileys').replace(/^@whiskeysockets\//, '').replace(/^baileys$/i, 'Baileys')}`,
+    '│',
+    '├─ ./ThankTo',
+    `│  ├─ ./#${ownerName}`,
+    `│  └─ ./#${name}`,
+    '│',
+    '▢ ./Menu List',
+    '│'
+  ]
+  rows.forEach((category, index) => {
+    const branch = index === rows.length - 1 ? '└─' : '├─'
+    lines.push(`${branch} ./#${String(index + 1).padStart(2, '0')} *${category.label}* · ${category.count}`)
+  })
+  lines.push(
+    `└─ ${name}`,
+    '',
+    `🎴 *Live games:* ${prefix}blackjack · ${prefix}games`,
+    `_Need something? Try ${prefix}help <section> · ${prefix}menulist_`
+  )
+  if (intro) lines.push('', intro)
+  return lines.join('\n')
+}
 function iphoneMenu({ name, stats }) {
   return [
     `*${name}*`, '', '*Information*', '──────────────',
@@ -44,4 +93,4 @@ function iphoneMenu({ name, stats }) {
   ].join('\n')
 }
 
-module.exports = { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, collectMenuStats, statsHeader, iphoneMenu }
+module.exports = { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, menustyleDecision, collectMenuStats, statsHeader, iphoneMenu, referenceListMenu }

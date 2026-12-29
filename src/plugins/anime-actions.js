@@ -5,6 +5,8 @@ const COMMANDS = [
 ]
 const API_URL = process.env.WAIFU_API_URL || 'https://api.waifu.pics/sfw'
 const FALLBACK_API_URL = process.env.NEKOS_API_URL || 'https://nekos.best/api/v2'
+// Categories nekos.best does not have, mapped to the closest one it does.
+const FALLBACK_MAP = { awoo: 'nya', bully: 'baka', cringe: 'facepalm', glomp: 'hug', kill: 'shoot', lick: 'peck', megumin: 'waifu', shinobu: 'waifu' }
 const { request } = require('../lib/http')
 
 module.exports = {
@@ -23,7 +25,7 @@ module.exports = {
       }
 
       if (!imageUrl) {
-        const response = await request(`${FALLBACK_API_URL}/${encodeURIComponent(command)}`, {}, { label: 'Anime fallback API', retries: 1 })
+        const response = await request(`${FALLBACK_API_URL}/${encodeURIComponent(FALLBACK_MAP[command] || command)}`, {}, { label: 'Anime fallback API', retries: 1 })
         const data = response.ok ? await response.json() : null
         imageUrl = data?.results?.[0]?.url
       }

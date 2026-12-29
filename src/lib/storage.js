@@ -12,9 +12,32 @@ const AUTH_DIR = process.env.AUTH_DIR
 
 const SESSION_PREFIX = 'WHITE-MD~'
 
+const ensuredDirs = new Set()
 function ensureDir(dirPath) {
-  fs.mkdirSync(dirPath, { recursive: true })
+  // dataPath() is called on hot paths; mkdirSync(recursive) every time is wasted syscalls.
+  if (!ensuredDirs.has(dirPath) || !fs.existsSync(dirPath)) {
+    fs.mkdirSync(dirPath, { recursive: true })
+    ensuredDirs.add(dirPath)
+  }
   return dirPath
+}
+
+// Parsed-JSON cache keyed by file + mtime + size. Settings/access/group files were
+// re-read and re-parsed from disk several times for every incoming message, which
+// blocks the event loop (and therefore every chat) on a slow panel disk. Callers
+// always get a clone, so mutating a loaded object never poisons the cache, and an
+// external edit is still picked up because the stat key changes.
+const jsonCache = new Map()
+function cloneJson(value) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+}
+function statKey(filePath) {
+  try {
+    const stat = fs.statSync(filePath)
+    return `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return null
+  }
 }
 
 function dataPath(filename) {
@@ -87,6 +110,8 @@ function writeJsonAtomic(filePath, data) {
   const fd = fs.openSync(tmpPath, 'w', 0o600)
   try { fs.writeFileSync(fd, serialized, 'utf8'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   fs.renameSync(tmpPath, filePath)
+  jsonCache.set(filePath, { key: statKey(filePath), value: cloneJson(data) })
+  while (jsonCache.size > 200) jsonCache.delete(jsonCache.keys().next().value)
 }
 
 /**
@@ -95,11 +120,19 @@ function writeJsonAtomic(filePath, data) {
  */
 function readJsonSafe(filePath, fallback = {}) {
   for (const candidate of [filePath, `${filePath}.bak`]) {
+    const key = statKey(candidate)
+    if (!key) continue
+    const cached = jsonCache.get(candidate)
+    if (cached && cached.key === key) return cloneJson(cached.value)
     try {
-      if (!fs.existsSync(candidate)) continue
       const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'))
-      if (parsed && typeof parsed === 'object') return parsed
+      if (parsed && typeof parsed === 'object') {
+        jsonCache.set(candidate, { key, value: cloneJson(parsed) })
+        while (jsonCache.size > 200) jsonCache.delete(jsonCache.keys().next().value)
+        return parsed
+      }
     } catch {
+      jsonCache.delete(candidate)
       // Try backup next
     }
   }

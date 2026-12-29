@@ -184,12 +184,21 @@ async function sendButtons(socket, jid, opts = {}, { quoted, noFallback = false,
 
   try {
     const { generateWAMessageFromContent, prepareWAMessageMedia } = require('@whiskeysockets/baileys')
+    // A hung media upload must not hang the menu/game with it: time out and let
+    // the plain-text fallback below answer instead.
+    const prepare = (content) => {
+      let timer
+      return Promise.race([
+        prepareWAMessageMedia(content, { upload: socket.waUploadToServer }).finally(() => clearTimeout(timer)),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Media upload timed out')), 12000); timer.unref?.() })
+      ])
+    }
     let header = { title: opts.title || '', hasMediaAttachment: false }
     if (opts.image) {
-      const media = await prepareWAMessageMedia({ image: opts.image }, { upload: socket.waUploadToServer })
+      const media = await prepare({ image: opts.image })
       header = { title: opts.title || '', hasMediaAttachment: true, imageMessage: media.imageMessage }
     } else if (opts.video) {
-      const media = await prepareWAMessageMedia({ video: opts.video }, { upload: socket.waUploadToServer })
+      const media = await prepare({ video: opts.video })
       header = { title: opts.title || '', hasMediaAttachment: true, videoMessage: media.videoMessage }
     }
     const interactiveMessage = {

@@ -236,8 +236,14 @@ async function synthesize(text, opts = {}) {
   const context = { voice, role, tiktokVoice: role ? ROLES[role].tiktok : undefined, lang: opts.lang }
 
   if (opts.engine) {
-    const result = await ENGINES[opts.engine](clean, context)
-    return { ...result, engine: opts.engine }
+    try {
+      const result = await ENGINES[opts.engine](clean, context)
+      return { ...result, engine: opts.engine }
+    } catch (error) {
+      // A named voice engine being down (e.g. Edge TTS) must not make the
+      // command fail when another engine can speak the same text.
+      if (opts.tried) opts.tried(opts.engine, error)
+    }
   }
 
   const failures = []

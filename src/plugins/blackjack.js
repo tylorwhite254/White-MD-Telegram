@@ -6,6 +6,17 @@ const { BETS, createTable, deal, doubleDown, handValue, hit, newRound, refill, s
 
 const tables = new Map()
 const MAX_TABLES = 1000
+// Rendering the table PNG is CPU work on the event loop; identical tables
+// (bet changes, repeated views) reuse the last render instead of redrawing.
+const cardCache = new Map()
+function renderCached(table) {
+  const key = JSON.stringify([table.balance, table.bet, table.active, table.doubled, table.wins || 0, table.losses || 0, table.pushes || 0, table.result, table.playerCards, table.dealerCards])
+  if (cardCache.has(key)) return cardCache.get(key)
+  const image = renderBlackjackCard(table)
+  cardCache.set(key, image)
+  while (cardCache.size > 60) cardCache.delete(cardCache.keys().next().value)
+  return image
+}
 
 function playerKey(jid, message) {
   const sender = message?.key?.participant || message?.key?.remoteJid || jid
@@ -23,7 +34,7 @@ function render(table) {
     : `${cardsText(table.dealerCards)}${table.dealerCards.length ? `  ·  ${handValue(table.dealerCards)}` : ''}`
   const playerCards = `${cardsText(table.playerCards)}${table.playerCards.length ? `  ·  ${handValue(table.playerCards)}` : ''}`
   return [
-    '🎴 *BLACKJACK · LIVE TABLE*',
+    '🎴 *BLACKJACK LIVE - WHITE MD*',
     '',
     `🪙 Balance: *${table.balance}* virtual coins`,
     `🎯 Bet: *${table.bet}*`,
@@ -33,6 +44,7 @@ function render(table) {
     '',
     table.result,
     '',
+    `Wins: ${table.wins || 0} · Losses: ${table.losses || 0} · Pushes: ${table.pushes || 0}`,
     '_Virtual coins only · no cash value_'
   ].join('\n')
 }
@@ -41,15 +53,15 @@ function tableControls(table, prefix) {
   const command = (action) => `${prefix}blackjack ${action}`
   const buttons = table.active
     ? [
-        { id: command('hit'), text: '👊 Hit' },
-        { id: command('stand'), text: '✋ Stand' },
+        { id: command('hit'), text: 'HIT +' },
+        { id: command('stand'), text: 'STAND ✋' },
         ...(table.playerCards.length === 2 && !table.doubled && table.balance >= table.bet
-          ? [{ id: command('double'), text: '⚡ Double down' }]
-          : [])
+          ? [{ id: command('double'), text: 'DOUBLE DOWN x2' }]
+          : [{ id: `${prefix}menu`, text: '☰ Menu' }])
       ]
     : [
-        { id: command('deal'), text: '🎴 Deal' },
-        { id: command('new'), text: '🔄 New round' }
+        { id: command('deal'), text: '🎴 DEAL' },
+        { id: command('new'), text: '🔄 NEW GAME' }
       ]
   const controls = { buttons }
   if (!table.active) {
@@ -60,7 +72,7 @@ function tableControls(table, prefix) {
           title: `🪙 Bet ${amount}`,
           description: amount === table.bet ? 'Current bet' : 'Set virtual-coin bet'
         }))
-    controls.list = { title: 'Choose bet', sectionTitle: 'Blackjack', rows }
+    controls.list = { title: 'Choose bet', sectionTitle: 'BLACKJACK LIVE - WHITE MD', rows }
   }
   return controls
 }
@@ -93,7 +105,7 @@ module.exports = {
     if (tables.size > MAX_TABLES) tables.delete(tables.keys().next().value)
 
     let image
-    try { image = renderBlackjackCard(table) } catch (error) { console.warn('[blackjack] Card rendering unavailable; using text:', error.message) }
+    try { image = renderCached(table) } catch (error) { console.warn('[blackjack] Card rendering unavailable; using text:', error.message) }
     await sendButtons(socket, jid, {
       image, text: render(table),
       footer: 'Blackjack · virtual coins only',

@@ -42,8 +42,10 @@ module.exports = {
 
     const apiKey = String(process.env.NEOXR_API_KEY || '').trim()
     if (!apiKey) {
+      const styled = style ? `${prompt}, ${style} style` : prompt
       return socket.sendMessage(jid, {
-        text: 'NeoXR image generation is not configured. Set NEOXR_API_KEY in your hosting environment.'
+        image: { url: require('../lib/ai-providers').freeImageUrl(styled) },
+        caption: `Generated image\nPrompt: ${styled.slice(0, 800)}`
       }, { quoted: message })
     }
 

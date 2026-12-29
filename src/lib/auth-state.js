@@ -10,10 +10,10 @@ const { BufferJSON, initAuthCreds, proto } = require('@whiskeysockets/baileys')
 
 const fixName = (name) => String(name).replace(/\//g, '__').replace(/:/g, '-')
 
-function writeAtomic(file, text) {
+function writeAtomic(file, text, { fsync = true } = {}) {
   const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
   const fd = fs.openSync(tmp, 'w')
-  try { fs.writeSync(fd, text); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  try { fs.writeSync(fd, text); if (fsync) fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
   fs.renameSync(tmp, file)
 }
 
@@ -35,14 +35,34 @@ async function useSafeMultiFileAuthState(folder) {
   const credsFile = path.join(folder, 'creds.json')
   const credsBak = path.join(folder, 'creds.json.bak')
 
+  // Signal keys are read/written constantly while messages flow. Reading them
+  // from disk and fsyncing every write blocks the event loop, so reads are
+  // cached in memory and only creds.json (the login itself) is fsynced.
+  // Key files are still written atomically (temp file + rename).
+  const keyCache = new Map()
   const writeData = (data, name) => {
     const file = path.join(folder, fixName(name))
     const text = JSON.stringify(data, BufferJSON.replacer)
-    writeAtomic(file, text)
-    if (name === 'creds.json') writeAtomic(credsBak, text)
+    const isCreds = name === 'creds.json'
+    writeAtomic(file, text, { fsync: isCreds })
+    if (isCreds) writeAtomic(credsBak, text)
+    else keyCache.set(name, data)
   }
-  const readData = (name) => readJson(path.join(folder, fixName(name)))
-  const removeData = (name) => { try { fs.rmSync(path.join(folder, fixName(name)), { force: true }) } catch {} }
+  const readData = (name) => {
+    if (keyCache.has(name)) return keyCache.get(name)
+    const value = readJson(path.join(folder, fixName(name)))
+    // Never cache a miss: a key written later (retry receipt, another socket
+    // instance finishing an in-flight write) must be seen, or every message
+    // needing that key fails to decrypt until the cache evicts it.
+    if (value == null) return value
+    keyCache.set(name, value)
+    while (keyCache.size > 5000) keyCache.delete(keyCache.keys().next().value)
+    return value
+  }
+  const removeData = (name) => {
+    keyCache.delete(name)
+    try { fs.rmSync(path.join(folder, fixName(name)), { force: true }) } catch {}
+  }
 
   let creds = readJson(credsFile)
   if (!creds) {

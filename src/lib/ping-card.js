@@ -21,7 +21,7 @@ function cpuTimes() {
 
 async function cpuPercent() {
   const a = cpuTimes()
-  await new Promise((resolve) => setTimeout(resolve, 250))
+  await new Promise((resolve) => setTimeout(resolve, 80))
   const b = cpuTimes()
   const total = b.total - a.total
   return total > 0 ? Math.max(0, Math.min(100, (1 - (b.idle - a.idle) / total) * 100)) : 0

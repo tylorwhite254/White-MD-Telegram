@@ -4,7 +4,7 @@ const { json } = require('../lib/http')
 const downloader = require('../lib/downloader')
 
 const SEARCH_URL = process.env.APK_SEARCH_URL || 'https://ws75.aptoide.com/api/7/apps/search'
-const MAX_APK_BYTES = Number(process.env.MAX_APK_BYTES || 150 * 1024 * 1024)
+const MAX_APK_BYTES = Number(process.env.MAX_APK_BYTES || 99 * 1024 * 1024) // WhatsApp document limit is about 100 MB
 const APK_MIME = 'application/vnd.android.package-archive'
 
 function mb(bytes) {
@@ -18,8 +18,9 @@ function safeName(value) {
 async function searchApps(query) {
   const url = `${SEARCH_URL}?${new URLSearchParams({ query, limit: '5' })}`
   const data = await json(url, { headers: { 'user-agent': 'White-MD' } }, { label: 'APK search', resource: 'Aptoide', retries: 1 })
+  const wanted = query.toLowerCase()
   return (data?.datalist?.list || [])
-    .filter((app) => app?.file?.path)
+    .filter((app) => app?.file?.path && !/^899\.|9999/.test(String(app.file.vername || '')))
     .map((app) => ({
       name: app.name,
       pkg: app.package,
@@ -29,18 +30,38 @@ async function searchApps(query) {
       icon: app.icon,
       developer: app.developer?.name
     }))
+    // Exact name/package first, so ".apk telegram" gets Telegram, not a clone.
+    .sort((a, b) => {
+      const score = (app) => (app.pkg?.toLowerCase() === wanted ? 0
+        : app.name?.toLowerCase() === wanted ? 1
+          : app.name?.toLowerCase().startsWith(wanted) ? 2 : 3)
+      return score(a) - score(b)
+    })
 }
 
 async function sendApk({ socket, jid, message, url, name, size }) {
   if (size && size > MAX_APK_BYTES) {
     await socket.sendMessage(jid, {
-      text: `${name} is ${mb(size)}, above the ${mb(MAX_APK_BYTES)} limit, so here is the direct link instead:\n${url}`
+      text: `${name} is ${mb(size)}, above WhatsApp's 100 MB document limit, so here is the direct download link instead:\n${url}`
     }, { quoted: message })
     return
   }
-  // WhatsApp streams the file from the URL, so large APKs are not held in memory.
+  // Download then upload the bytes: Telegram often refuses to fetch APK
+  // URLs itself, which made .apk fail even when search worked.
+  const response = await fetch(url, {
+    headers: { 'user-agent': 'Mozilla/5.0 WhiteMD' },
+    signal: AbortSignal.timeout(180000)
+  })
+  if (!response.ok) throw new Error(`APK download returned HTTP ${response.status}`)
+  const buffer = Buffer.from(await response.arrayBuffer())
+  if (buffer.length > MAX_APK_BYTES) {
+    await socket.sendMessage(jid, {
+      text: `${name} is ${mb(buffer.length)}, above WhatsApp's 100 MB document limit, so here is the direct download link instead:\n${url}`
+    }, { quoted: message })
+    return
+  }
   await socket.sendMessage(jid, {
-    document: { url },
+    document: buffer,
     mimetype: APK_MIME,
     fileName: `${safeName(name)}.apk`,
     caption: `${name}${size ? ` · ${mb(size)}` : ''}`

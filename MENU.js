@@ -12,7 +12,12 @@ module.exports = {
   mood: '🌙',
   // Bundled photos rotate in order; custom media takes priority.
   menuLocalMedia: ['menu-1.jpeg', 'menu-2.jpeg', 'menu-3.jpeg', 'menu-4.jpeg'],
-  menuMedia: [],  // Link opened by the Channel button on the menu.
+  // Owner's menu photos: these rotate on every .menu, in this order.
+  menuMedia: [
+    'https://files.catbox.moe/lz5twe.jpg',
+    'https://files.catbox.moe/dac8u0.jpg',
+    'https://files.catbox.moe/wtxcfq.jpg'
+  ],
   channelUrl: 'https://whatsapp.com/channel/0029VbAvp6OCXC3LkXKNmM3X',
   ownerName: 'Tylor White',
   library: '@whiskeysockets/baileys',
@@ -37,6 +42,6 @@ module.exports = {
     fun: ['compliment', 'truth', 'dare', 'flirt', 'character', 'insult', 'insult2', 'gn', 'goodnight', 'roseday', 'rose', 'meme', 'shayari', 'advice', 'advice2', 'joke2', 'quote2', 'quote3', 'fact2', 'davidfact', 'davidtruth', 'periodic', 'pickup', 'pickupline', 'pokemon', 'reverse', 'readmore', 'hide', 'fancy', 'style', 'emojimix', 'say', 'echo', 'husbu', 'simage', 'trivia2', 'define2', 'bible2'],
     religion: ['quran', 'bible'],
     group: ['tagall', 'kick', 'add', 'promote', 'demote', 'group', 'grouplink', 'autowelcome', 'autogoodbye', 'antilink', 'antiinstagram', 'antifacebook', 'clear', 'delete', 'del', 'setgname', 'setnamegc', 'setgdesc', 'setdesc', 'hidetag', 'tagadmins', 'admins', 'revoke', 'mute', 'unmute', 'approve', 'reject', 'warn', 'warnings', 'resetwarn', 'leave'],
-    owner: ['pin', 'unpin', 'pinchat', 'unpinchat', 'clearchat', 'archivechat', 'unarchivechat', 'mutechat', 'unmutechat', 'markread', 'markunread', 'setbio', 'disappear', 'privacy', 'lastseen', 'online', 'ppprivacy', 'statusprivacy', 'readreceipts', 'groupadd', 'ban', 'unban', 'banlist', 'clearbans', 'bangroup', 'unbangroup', 'bannedgroups', 'addsudo', 'delsudo', 'sudolist', 'antidm', 'anticall', 'cooldown', 'maintenance', 'stats', 'saydm', 'bcdm', 'autoreply', 'owner', 'ownerchannel', 'channel', 'botabout', 'botinfo', 'info', 'settings', 'setbotname', 'profilename', 'setbotabout', 'setbotbio', 'setbotprofile', 'setbotpp', 'setbotpic', 'delbotprofile', 'delbotpp', 'removephoto', 'setprefix', 'delprefix', 'setmenuimage', 'deletefunct', 'restorefunct', 'antiviewonce', 'autovv', 'autoviewonce', 'antidelete', 'pair', 'backup', 'sessionid', 'mode', 'menustyle', 'update', 'restart', 'shareAPI', 'plugin', 'autorecord', 'autorecording', 'autotype', 'autotyping', 'autoviewstatus', 'autostatus', 'autolikestatus', 'autoreact', 'jid', 'chatid', 'id', 'chid', 'checkidch', 'runtime', 'uptime', 'broadcast', 'bc', 'block', 'unblock', 'getpp', 'join']
+    owner: ['pin', 'unpin', 'pinchat', 'unpinchat', 'clearchat', 'archivechat', 'unarchivechat', 'mutechat', 'unmutechat', 'markread', 'markunread', 'setbio', 'disappear', 'privacy', 'lastseen', 'online', 'ppprivacy', 'statusprivacy', 'readreceipts', 'groupadd', 'ban', 'unban', 'banlist', 'clearbans', 'bangroup', 'unbangroup', 'bannedgroups', 'addsudo', 'delsudo', 'sudolist', 'antidm', 'anticall', 'cooldown', 'maintenance', 'stats', 'saydm', 'bcdm', 'autoreply', 'owner', 'ownerchannel', 'channel', 'botabout', 'botinfo', 'info', 'settings', 'setbotname', 'profilename', 'setbotabout', 'setbotbio', 'setbotprofile', 'setbotpp', 'setbotpic', 'delbotprofile', 'delbotpp', 'removephoto', 'setprefix', 'delprefix', 'setmenuimage', 'deletefunct', 'restorefunct', 'antiviewonce', 'autovv', 'autoviewonce', 'antidelete', 'pair', 'backup', 'sessionid', 'mode', 'menustyle', 'update', 'restart', 'shareAPI', 'plugin', 'autorecord', 'autorecording', 'autotype', 'autotyping', 'autoviewstatus', 'autostatus', 'autolikestatus', 'autoreact', 'statusemoji', 'statusreact', 'jid', 'chatid', 'id', 'chid', 'checkidch', 'runtime', 'uptime', 'health', 'botstatus', 'broadcast', 'bc', 'block', 'unblock', 'getpp', 'join']
   }
 }

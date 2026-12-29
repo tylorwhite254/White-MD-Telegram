@@ -10,10 +10,13 @@ const { askChatGPT } = require('./lib/chatgpt')
 const { enforceAntiLinks } = require('./lib/anti-links')
 const { enforceBadWords } = require('./lib/bad-words')
 const { resolvePublicPort, resolvePublicBase } = require('./lib/hosting')
-const { reconnectDelay, watchdogAction, conflictDelay } = require('./lib/stability')
-const { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, collectMenuStats, statsHeader, iphoneMenu } = require('./lib/menu-presentation')
-const { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure } = require('./lib/reliability')
+const { reconnectDelay, watchdogAction, conflictDelay, silentDeathAction, decryptFailureAction, sendFailureAction } = require('./lib/stability')
+const { sessionJitterMs } = require('./lib/session-capacity')
+const { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, menustyleDecision, collectMenuStats, statsHeader, iphoneMenu, referenceListMenu } = require('./lib/menu-presentation')
+const { SPINNER, loadingText } = require('./lib/loading')
+const { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure, withTimeout } = require('./lib/reliability')
 const { createPairing, isLinked, numberProblem } = require('./lib/pairing')
+const { createSingleFlight, disposeSocket } = require('./lib/connection-guard')
 const { senderIds, pnForJid, rememberPair, rememberParticipants, isLid } = require('./lib/group-admin')
 const { extractButtonId, sendButtons, withAutoButtons, unwrap: unwrapContent } = require('./lib/buttons')
 const { buildPingCard, buildPlanetCard } = require('./lib/ping-card')
@@ -39,8 +42,10 @@ const { installPlugin, listPlugins: listCustomPlugins, removePlugin } = require(
 const { shouldReplaceDuplicate } = require('./lib/plugin-priority')
 const { messageDeduplicationKey } = require('./lib/message-key')
 const { recordGroupMessage } = require('./lib/group-activity')
-const { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey } = require('./lib/message-upsert')
-const { containsViewOnce, recoverMedia } = require('./lib/media-recovery')
+const { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey, isFreshStatus } = require('./lib/message-upsert')
+const { createStatusAutomation, normalizeStatusEmoji } = require('./lib/status-automation')
+const { containsViewOnce, recoverMedia, findMedia, buildPayload, downloadMedia: downloadProtectedMedia } = require('./lib/media-recovery')
+const { createAntiDeleteCache, describeMessage, senderLabel } = require('./lib/anti-delete')
 const {
   isUserBanned,
   isGroupBanned,
@@ -131,12 +136,27 @@ let shuttingDownBot = false
 let sessionLinked = false
 let offlineSince = 0
 let lastForcedReconnect = 0
+let lastProbeOkAt = 0
+let lastProbeAt = 0
+let probeFailures = 0
+let probeInFlight = false
 let commandPrefix = loadPrefix()
 const handledMessageIds = new Set()
 const automationState = { channel: 'not run', group: 'not run' }
-const recentMessages = new Map()
-const RECENT_MESSAGE_TTL_MS = 15 * 60 * 1000
-const MAX_RECENT_MESSAGES = 500
+// Anti-delete cache: 72h window by default (WhatsApp's delete-for-everyone
+// window is ~2 days), media proactively downloaded to this session's data
+// dir with hard count/byte bounds so many sessions cannot grow unbounded.
+const antiDeleteCache = createAntiDeleteCache({
+  dir: dataPath('anti-delete'),
+  ttlMs: Math.max(1, Number(process.env.ANTI_DELETE_TTL_HOURS || 72)) * 60 * 60000,
+  maxMessages: Number(process.env.ANTI_DELETE_MAX_MESSAGES || 2000),
+  maxMediaBytes: Number(process.env.ANTI_DELETE_MAX_MEDIA_MB || 100) * 1024 * 1024,
+  maxMediaItemBytes: Number(process.env.ANTI_DELETE_MAX_ITEM_MB || 25) * 1024 * 1024,
+  maxConcurrentDownloads: Number(process.env.ANTI_DELETE_DOWNLOAD_CONCURRENCY || 2),
+  logger,
+  downloadMedia: (message, found) => withTimeout(
+    downloadProtectedMedia(found, { message, socket, logger }), 60000, 'Anti-delete media download')
+})
 let presenceTimer = null
 // ── Reliability state ──────────────────────────────────────────────
 const PRESENCE_INTERVAL_MS = Math.max(60000, Number(process.env.PRESENCE_INTERVAL_MS || 10 * 60000))
@@ -144,17 +164,27 @@ const sentMessages = createMessageStore({ max: 3000 })
 const msgRetryCounterCache = createTtlCache({ ttlMs: 60 * 60000, max: 5000 })
 const groupCache = createGroupCache({ ttlMs: Number(process.env.GROUP_CACHE_TTL_MS || 5 * 60000) })
 const presenceThrottle = createThrottle(10000)
-const statusLikeThrottle = createThrottle(30000)
 const chatQueue = createChatQueue({
-  timeoutMs: Number(process.env.COMMAND_QUEUE_TIMEOUT_MS || 90000),
+  // A stuck command releases its chat after 25s (it may still finish and reply
+  // later) instead of making the bot look dead in that chat for 90 seconds.
+  timeoutMs: Number(process.env.COMMAND_QUEUE_TIMEOUT_MS || 25000),
   onTimeout: (jid) => logger.warn({ jid }, 'A command is taking very long; newer messages in this chat are no longer waiting for it'),
-  onError: (error) => logger.error({ err: error }, 'Message handler failed')
+  onError: (error) => logger.error({ err: error }, 'Message handler failed'),
+  maxPendingPerChat: Number(process.env.CHAT_QUEUE_MAX_PENDING || 20),
+  onDrop: (jid) => logger.warn({ jid }, 'Chat queue full; dropping message instead of queueing forever')
 })
 let quietUntil = 0
 let lastInboundAt = 0
+let lastMessageAt = 0
+let connectGeneration = 0
 let lastRateLimitAt = 0
 let decryptFailures = 0
 let lastDecryptWarningAt = 0
+let lastDecryptForceAt = 0
+let lastReplyAt = 0
+let consecutiveSendFailures = 0
+let reconnectCount = 0
+const processStartedAt = Date.now()
 let conflictCount = 0
 let lastOpenAt = 0
 // After WhatsApp says the number is sending too much, optional traffic stops for a while.
@@ -166,10 +196,54 @@ function noteSendError(error) {
   console.log('\x1b[93m[RATE LIMIT]\x1b[0m WhatsApp is throttling this number. Loading animations, typing and online signals are paused for 10 minutes.')
   logger.warn({ err: error }, 'WhatsApp rate limit reached')
 }
+// Auto-status views/reactions are queued and spaced out, never dropped:
+// bursts after a reconnect used to lose every status after the first.
+const statusAutomation = createStatusAutomation({
+  isQuiet: backgroundQuiet,
+  logger,
+  flushViews: async (keys) => {
+    if (!socket) throw new Error('WhatsApp socket is not connected')
+    await socket.readMessages(keys)
+    console.log(`[STATUS] Marked ${keys.length} status(es) as viewed`)
+    logger.info({ count: keys.length }, 'Automatically marked statuses as viewed')
+  },
+  react: async ({ key, poster }) => {
+    if (!socket) throw new Error('WhatsApp socket is not connected')
+    const me = socket.user?.id ? `${String(socket.user.id).split(':')[0].split('@')[0]}@s.whatsapp.net` : null
+    const emoji = getStatusEmoji()
+    try {
+      // Status reactions go to the status broadcast with the poster listed.
+      await socket.sendMessage('status@broadcast', { react: { text: emoji, key } }, { statusJidList: [poster, me].filter(Boolean) })
+    } catch (error) {
+      logger.warn({ err: error, statusId: key.id, poster }, 'Status broadcast reaction failed; trying poster chat')
+      await socket.sendMessage(poster, { react: { text: emoji, key } })
+    }
+    console.log(`[STATUS] Reacted ${emoji} to a status from +${jidToNumber(poster)}`)
+    logger.info({ statusId: key.id, emoji }, 'Automatically reacted to a status')
+  }
+})
 function noteDecryptResult(message) {
   if (message?.key?.fromMe) return
+  // Some statuses cannot be decrypted by design; they must not look like a
+  // desynced signal session and force reconnects.
+  if (isStatusMessage(message)) return
   if (!isDecryptFailure(message)) { if (message?.message) decryptFailures = 0; return }
   decryptFailures += 1
+  // Unreadable messages still arrive, so the silence watchdog sees activity
+  // and never acts. Escalate here instead: a fresh connection resyncs the
+  // signal session in most cases; the cooldown prevents a reconnect loop.
+  const action = decryptFailureAction({
+    failures: decryptFailures,
+    threshold: Number(process.env.DECRYPT_FAILURE_RECONNECT_AFTER || 8),
+    sinceLastForceMs: lastDecryptForceAt ? Date.now() - lastDecryptForceAt : Infinity,
+    cooldownMs: Number(process.env.DECRYPT_FAILURE_COOLDOWN_MS || 30 * 60000)
+  })
+  if (action === 'force-reconnect' && isReady && sessionLinked) {
+    lastDecryptForceAt = Date.now()
+    decryptFailures = 0
+    forceFreshConnection('Incoming messages stopped decrypting (signal session desync)')
+    return
+  }
   if (decryptFailures >= 15 && Date.now() - lastDecryptWarningAt > 10 * 60000) {
     lastDecryptWarningAt = Date.now()
     console.log('\x1b[91m[SESSION]\x1b[0m Incoming messages cannot be read with the saved login. If this continues, unlink this device in WhatsApp and pair the bot again.')
@@ -253,33 +327,50 @@ function getMenuImageUrl(menuConfig) {
   return selected
 }
 
+function defaultMenuRotation() {
+  const menu = loadMenu()
+  return [
+    ...(Array.isArray(menu.menuMedia) ? menu.menuMedia.filter((url) => /^https?:\/\//i.test(url)) : []),
+    ...(Array.isArray(menu.menuLocalMedia) ? menu.menuLocalMedia.map((file) => `local:${file}`) : [])
+  ]
+}
+
 function setMenuImage(url) {
+  // .setmenuimage <url> changes the menu image to that one picture: it is
+  // used on every menu and on the startup message until changed/cleared.
   const settings = loadSettings()
   if (url) {
     settings.menuImage = url
-    settings.menuImages = [url]
-    settings.menuMediaIndex = 0
+    delete settings.menuImages
   } else {
     delete settings.menuImage
     delete settings.menuImages
-    delete settings.menuMediaIndex
   }
+  settings.menuMediaIndex = 0
+  settings.menuRotationIndex = 0
   saveSettings(settings)
 }
 
 function addMenuImage(url) {
+  // .setmenuimage add <url> adds to the current rotation (starting from the
+  // default linked + bundled photos, or from a single set image).
   const settings = loadSettings()
-  const existing = Array.isArray(settings.menuImages) ? settings.menuImages : []
+  const existing = Array.isArray(settings.menuImages) && settings.menuImages.length
+    ? settings.menuImages
+    : (settings.menuImage ? [settings.menuImage] : defaultMenuRotation())
   settings.menuImages = [...new Set([...existing, url])]
   delete settings.menuImage
   settings.menuMediaIndex = 0
+  settings.menuRotationIndex = 0
   saveSettings(settings)
   return settings.menuImages
 }
 
 function getMenuImages() {
   const settings = loadSettings()
-  return Array.isArray(settings.menuImages) ? settings.menuImages : []
+  if (Array.isArray(settings.menuImages) && settings.menuImages.length) return settings.menuImages
+  if (settings.menuImage) return [settings.menuImage]
+  return defaultMenuRotation()
 }
 
 function setChatGPTAuto(enabled) {
@@ -336,45 +427,87 @@ function setAntiDelete(enabled) {
   const settings = loadSettings()
   settings.antiDelete = Boolean(enabled)
   saveSettings(settings)
+  if (!enabled) antiDeleteCache.clear()
 }
 
 function isAntiDeleteEnabled() {
-  return loadSettings().antiDelete === true
-}
-
-function messageCacheKey(key) {
-  return `${key?.remoteJid || ''}:${key?.id || ''}`
+  const saved = loadSettings().antiDelete
+  if (typeof saved === 'boolean') return saved
+  return String(process.env.ANTI_DELETE || '').toLowerCase() === 'true'
 }
 
 function rememberRecentMessage(message) {
-  const key = message?.key
-  if (!key?.id || !key?.remoteJid || !message?.message || message.message.protocolMessage) return
-  const now = Date.now()
-  for (const [cacheKey, entry] of recentMessages) {
-    if (entry.expiresAt <= now) recentMessages.delete(cacheKey)
-  }
-  recentMessages.set(messageCacheKey(key), { key, message: message.message, expiresAt: now + RECENT_MESSAGE_TTL_MS })
-  while (recentMessages.size > MAX_RECENT_MESSAGES) recentMessages.delete(recentMessages.keys().next().value)
+  // Only cache while anti-delete is ON: no silent retention when it is off.
+  if (!isAntiDeleteEnabled()) return
+  if (message?.key?.fromMe) return
+  antiDeleteCache.remember(message)
+}
+
+function deployerJid() {
+  // The person who deployed/paired this bot: the linked WhatsApp account itself.
+  const own = String(socket?.user?.id || botJid || '').split(':')[0].split('@')[0].replace(/[^0-9]/g, '')
+  return own ? `${own}@s.whatsapp.net` : ''
 }
 
 function ownerInboxJid() {
-  return OWNER_NUMBER ? `${OWNER_NUMBER}@s.whatsapp.net` : ''
+  if (OWNER_NUMBER) return `${OWNER_NUMBER}@s.whatsapp.net`
+  // No OWNER_NUMBER configured: saved media goes to the deployer's own chat
+  // instead of being silently dropped.
+  return deployerJid()
 }
 
-async function forwardProtectedMessage(message, reason) {
-  const ownerJid = ownerInboxJid()
-  if (!ownerJid || !socket) return false
-  const sourceJid = message?.key?.remoteJid || 'unknown chat'
-  const sender = (message?.key?.participant || sourceJid).split(':')[0].split('@')[0]
-  const recovered = await recoverMedia(message)
-  if (recovered) {
-    const originalCaption = recovered.payload.caption || ''
-    recovered.payload.caption = `WhiteMD Beta ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}${originalCaption ? `\n\n${originalCaption}` : ''}`.slice(0, 4000)
-    await socket.sendMessage(ownerJid, recovered.payload)
-  } else {
-    const text = getText(message) || '[media or message content unavailable]'
-    await socket.sendMessage(ownerJid, { text: `WhiteMD Beta ${reason} recovery\nFrom: ${sender}\nChat: ${sourceJid}\n\n${text}`.slice(0, 6000) })
+function viewOnceRecipientJids() {
+  // Saved view-once media always goes to the deployer's private (self) chat,
+  // and also to OWNER_NUMBER when that is a different person. One copy only
+  // when both are the same number.
+  const recipients = []
+  for (const jid of [deployerJid(), OWNER_NUMBER ? `${OWNER_NUMBER}@s.whatsapp.net` : '']) {
+    if (jid && !recipients.includes(jid)) recipients.push(jid)
   }
+  return recipients
+}
+
+async function forwardProtectedMessage(entry, reason, { deletedBy = '' } = {}) {
+  const recipients = viewOnceRecipientJids()
+  if (!recipients.length || !socket) return false
+  const message = { key: entry.key, message: entry.message }
+  const sourceJid = entry.key?.remoteJid || 'unknown chat'
+  const from = senderLabel(entry.key, entry.pushName, pnForJid)
+  const where = sourceJid === 'status@broadcast' ? 'Status' : sourceJid.endsWith('@g.us') ? `Group: ${sourceJid}` : `Chat: ${sourceJid}`
+  const header = `🗑️ *Deleted message recovered*\nFrom: ${from}\n${where}${deletedBy && deletedBy !== from ? `\nDeleted by: ${deletedBy}` : ''}`
+  let sent = false
+  const found = findMedia(entry.message)
+  if (found) {
+    try {
+      const cachedBuffer = await antiDeleteCache.readMedia(entry)
+      const recovered = await recoverMedia(message, '', { buffer: cachedBuffer, socket, logger })
+      const originalCaption = recovered.payload.caption || ''
+      const caption = `${header}${originalCaption ? `\n\n${originalCaption}` : ''}`.slice(0, 4000)
+      if (found.type === 'audioMessage' || found.type === 'stickerMessage') {
+        for (const recipient of recipients) {
+          await socket.sendMessage(recipient, { text: caption })
+          await socket.sendMessage(recipient, recovered.payload)
+        }
+      } else {
+        recovered.payload.caption = caption
+        for (const recipient of recipients) await socket.sendMessage(recipient, recovered.payload)
+      }
+      sent = true
+    } catch (error) {
+      // Media gone (deleted before caching, too large, expired): still send
+      // the attribution + caption/text instead of losing the recovery.
+      logger.warn({ err: error }, 'Anti-delete media recovery failed; sending text fallback')
+    }
+  }
+  if (!sent) {
+    const described = describeMessage(message)
+    const note = found ? '\n\n[media could not be recovered]' : ''
+    for (const recipient of recipients) {
+      await socket.sendMessage(recipient, { text: `${header}\n\n${described.text}${note}`.slice(0, 6000) })
+    }
+  }
+  await antiDeleteCache.discardMedia(entry).catch(() => {})
+  logger.info({ reason, from, chat: sourceJid }, 'Anti-delete recovery forwarded')
   return true
 }
 
@@ -382,35 +515,82 @@ async function processProtectedMessage(message) {
   const protocol = message?.message?.protocolMessage
   if (protocol && (protocol.type === 0 || protocol.type === 'REVOKE')) {
     if (!isAntiDeleteEnabled()) return
-    const cached = recentMessages.get(messageCacheKey(protocol.key))
-    if (!cached || cached.expiresAt <= Date.now()) return
-    recentMessages.delete(messageCacheKey(protocol.key))
+    const entry = antiDeleteCache.claimRevoke(protocol.key)
+    if (!entry) {
+      logger.debug({ id: protocol.key?.id }, 'Anti-delete: deleted message was not in cache (seen before enabling, offline, or expired)')
+      return
+    }
+    const deleterKey = { ...(message.key || {}), participant: message.key?.participant || protocol.key?.participant }
+    const deletedBy = senderLabel(deleterKey, message.pushName, pnForJid)
     try {
-      await forwardProtectedMessage({ key: cached.key, message: cached.message }, 'anti-delete')
+      await forwardProtectedMessage(entry, 'anti-delete', { deletedBy })
     } catch (error) {
       logger.warn({ err: error }, 'Anti-delete recovery failed')
     }
     return
   }
+  if (protocol && (protocol.type === 14 || protocol.type === 'MESSAGE_EDIT')) {
+    if (!isAntiDeleteEnabled() || message.key?.fromMe) return
+    const edited = protocol.editedMessage
+    const result = antiDeleteCache.updateEdited(protocol.key, edited)
+    if (!result || result.before.text === result.after.text) return
+    const recipients = viewOnceRecipientJids()
+    if (!recipients.length || !socket) return
+    const from = senderLabel(result.entry.key, result.entry.pushName, pnForJid)
+    const text = `✏️ *Edited message*\nFrom: ${from}\nChat: ${result.entry.key.remoteJid}\n\nBefore: ${result.before.text}\n\nAfter: ${result.after.text}`.slice(0, 6000)
+    for (const recipient of recipients) await socket.sendMessage(recipient, { text }).catch((error) => logger.warn({ err: error }, 'Anti-delete edit forward failed'))
+    return
+  }
   rememberRecentMessage(message)
 }
 
+const viewOnceHandled = new Set()
 async function forwardViewOnceToOwner(message, jid) {
   if (!message?.message || message.key?.fromMe || jid === 'status@broadcast') return
   if (!isAntiViewOnceEnabled() || !containsViewOnce(message.message)) return
   const viewOnce = require('./lib/view-once')
   const found = viewOnce.findViewOnce(message.message)
   if (!found) return
-  const ownerJid = ownerInboxJid()
-  if (!ownerJid) return
+  const recipients = viewOnceRecipientJids()
+  if (!recipients.length) {
+    logger.warn('Anti-view-once is ON but the deployer number is not known yet; skipping one view-once message')
+    return
+  }
+  const dedupeKey = `${jid}|${message.key.id || ''}`
+  if (message.key.id && viewOnceHandled.has(dedupeKey)) return
+  if (message.key.id) {
+    viewOnceHandled.add(dedupeKey)
+    while (viewOnceHandled.size > 1000) viewOnceHandled.delete(viewOnceHandled.values().next().value)
+  }
   try {
-    const buffer = await viewOnce.downloadViewOnce(found)
-    const from = (message.key.participant || jid).split('@')[0].split(':')[0]
+    let buffer
+    try {
+      buffer = await withTimeout(viewOnce.downloadViewOnce(found, { message, socket, logger }), 60000, 'View-once download')
+    } catch (firstError) {
+      // One retry: media links and re-uploads are flaky right after delivery.
+      await new Promise((resolve) => setTimeout(resolve, 2000))
+      buffer = await withTimeout(viewOnce.downloadViewOnce(found, { message, socket, logger }), 60000, 'View-once download')
+      void firstError
+    }
+    const rawFrom = message.key.participant || jid
+    const pn = message.key.participantPn || message.key.senderPn || (isLid(rawFrom) ? pnForJid(rawFrom) : '')
+    const from = String(pn || rawFrom).split('@')[0].split(':')[0]
     const where = jid.endsWith('@g.us') ? `\nGroup: ${jid}` : ''
     const caption = `👁️ *View-once saved*\nFrom: +${from}${message.pushName ? ` (${message.pushName})` : ''}${where}`
-    await socket.sendMessage(ownerJid, viewOnce.buildPayload(found, buffer, caption))
-    if (found.type === 'audioMessage') await socket.sendMessage(ownerJid, { text: caption })
+    const payload = viewOnce.buildPayload(found, buffer, caption)
+    const results = await Promise.allSettled(recipients.map(async (recipient) => {
+      await socket.sendMessage(recipient, payload)
+      if (found.type === 'audioMessage') await socket.sendMessage(recipient, { text: caption })
+    }))
+    const delivered = results.filter((result) => result.status === 'fulfilled').length
+    if (!delivered) throw results[0]?.reason || new Error('View-once forward failed')
+    if (delivered < recipients.length) {
+      logger.warn({ delivered, recipients: recipients.length }, 'View-once media reached only some recipients')
+    }
+    logger.info({ from, type: found.type, delivered }, 'Auto-saved view-once media to the deployer private chat')
   } catch (error) {
+    // Let a re-delivery try again instead of remembering a failure forever.
+    viewOnceHandled.delete(dedupeKey)
     logger.warn({ err: error }, 'Could not auto-save view-once media')
   }
 }
@@ -427,13 +607,14 @@ function isAutoLikeStatusEnabled() {
 
 function getStatusEmoji() {
   const settings = loadSettings()
-  if (typeof settings.statusEmoji === 'string' && settings.statusEmoji.trim()) return settings.statusEmoji.trim()
-  return process.env.AUTO_STATUS_REACTION || '❤️'
+  return normalizeStatusEmoji(settings.statusEmoji) ||
+    normalizeStatusEmoji(process.env.AUTO_STATUS_REACTION) ||
+    '❤️'
 }
 
 function setStatusEmoji(emoji) {
   const settings = loadSettings()
-  settings.statusEmoji = String(emoji || '').trim().slice(0, 8)
+  settings.statusEmoji = normalizeStatusEmoji(emoji) || '❤️'
   saveSettings(settings)
   return settings.statusEmoji
 }
@@ -459,11 +640,17 @@ function withAllCommands(listed) {
   return categories
 }
 
+let menuCache = null
 function loadMenu() {
+  // MENU.js + the full command list were rebuilt on every .menu/category.
+  // Cache until MENU.js changes on disk or the plugin set changes size.
+  let stamp = ''
+  try { const stat = fs.statSync(MENU_FILE); stamp = `${stat.mtimeMs}:${stat.size}:${plugins.size}` } catch {}
+  if (menuCache && stamp && menuCache.stamp === stamp) return menuCache.value
   try {
     delete require.cache[require.resolve(MENU_FILE)]
     const menu = require(MENU_FILE)
-    return {
+    const value = {
       heading: typeof menu.heading === 'string' && menu.heading ? menu.heading : BOT_NAME,
       intro: typeof menu.intro === 'string' ? menu.intro : '',
       plan: typeof menu.plan === 'string' ? menu.plan : '',
@@ -474,8 +661,11 @@ function loadMenu() {
       metadataLabels: menu.metadataLabels && typeof menu.metadataLabels === 'object' ? menu.metadataLabels : {},
       categories: withAllCommands(menu.categories && typeof menu.categories === 'object' ? menu.categories : {}),
       channelUrl: typeof menu.channelUrl === 'string' ? menu.channelUrl : '',
-      menuMedia: Array.isArray(menu.menuMedia) ? menu.menuMedia : []
+      menuMedia: Array.isArray(menu.menuMedia) ? menu.menuMedia : [],
+      menuLocalMedia: Array.isArray(menu.menuLocalMedia) ? menu.menuLocalMedia : []
     }
+    if (stamp) menuCache = { stamp, value }
+    return value
   } catch (error) {
     logger.warn({ err: error }, 'Custom MENU.js could not be loaded; using an empty menu')
     return { heading: BOT_NAME, intro: '', ownerName: 'Tylor White', library: '@whiskeysockets/baileys', metadataLabels: {}, categories: {}, menuMedia: [] }
@@ -512,6 +702,11 @@ function isOwnerMessage(message, jid) {
   // WhatsApp may show the sender by a hidden id instead of a phone number; check every id we know.
   const ids = senderIds(message?.key?.remoteJid ? message : { key: { ...(message?.key || {}), remoteJid: jid } })
   if (OWNER_NUMBER && ids.includes(OWNER_NUMBER)) return true
+  // The deployer (the linked account itself) is always an owner, even when
+  // OWNER_NUMBER was never set or names a different number. Without this,
+  // owner commands sent from the deployer's other phone were silently ignored.
+  const deployer = deployerJid().split('@')[0]
+  if (deployer && ids.includes(deployer)) return true
   return ids.some((id) => isSudoUser(id))
 }
 
@@ -653,7 +848,9 @@ app.get('/health', (_req, res) => {
     whatsapp: isReady ? 'connected' : connectionState,
     dataDir: DATA_DIR,
     // Signs of a bot that is connected but not answering.
-    lastMessageSecondsAgo: lastInboundAt ? Math.round((Date.now() - lastInboundAt) / 1000) : null,
+    lastMessageSecondsAgo: lastMessageAt ? Math.round((Date.now() - lastMessageAt) / 1000) : null,
+    lastEventSecondsAgo: lastInboundAt ? Math.round((Date.now() - lastInboundAt) / 1000) : null,
+    watchdogReconnects: reconnectCount,
     rateLimited: backgroundQuiet(),
     lastRateLimitSecondsAgo: lastRateLimitAt ? Math.round((Date.now() - lastRateLimitAt) / 1000) : null,
     unreadableMessages: decryptFailures,
@@ -672,7 +869,10 @@ installWebPairing(app, {
     mode: getBotMode(),
     plugins: plugins.size,
     uptimeSeconds: Math.floor(process.uptime()),
-    qr: latestQr || null
+    qr: latestQr || null,
+    lastMessageSecondsAgo: lastMessageAt ? Math.round((Date.now() - lastMessageAt) / 1000) : null,
+    lastEventSecondsAgo: lastInboundAt ? Math.round((Date.now() - lastInboundAt) / 1000) : null,
+    watchdogReconnects: reconnectCount
   }),
   requestPairingCode: async (phoneNumber) => {
     pairAttempts = 0
@@ -687,7 +887,7 @@ installWebPairing(app, {
     socket = null
     pairing.detach()
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-    try { oldSocket?.end(undefined) } catch {}
+    disposeSocket(oldSocket)
     fs.rmSync(AUTH_DIR, { recursive: true, force: true })
     await sessionDb.remove(SESSION_STORE_KEY)
     selectedLoginMethod = 'pair'
@@ -716,6 +916,7 @@ function isGroup(jid = '') {
 
 function installConversationLogging() {
   if (!socket || socket.__whiteMdConversationLogging) return
+  const ownerSocket = socket
   const originalSendMessage = socket.sendMessage.bind(socket)
   socket.sendMessage = async (jid, content, options) => {
     {
@@ -723,12 +924,30 @@ function installConversationLogging() {
       consoleChat.outgoing(BOT_NAME, text)
     }
     try {
-      const sent = await originalSendMessage(jid, content, options)
+      const sent = await withTimeout(originalSendMessage(jid, content, options), Number(process.env.SEND_TIMEOUT_MS || 30000), 'WhatsApp send')
       // Kept so the reply can be sent again when the receiving phone asks for it.
       sentMessages.remember(sent)
+      lastReplyAt = Date.now()
+      consecutiveSendFailures = 0
       return sent
     } catch (error) {
       noteSendError(error)
+      // A socket can look ready while every send fails (no close event ever
+      // arrives). Count consecutive non-rate-limit failures on the current
+      // socket and force a fresh connection instead of staying silent.
+      const optionalTraffic = jid === 'status@broadcast' || Boolean(content?.react)
+      if (socket === ownerSocket && isReady && sessionLinked && !isRateLimitError(error) && !optionalTraffic) {
+        consecutiveSendFailures += 1
+        const action = sendFailureAction({
+          consecutiveFailures,
+          threshold: Number(process.env.SEND_FAILURE_RECONNECT_AFTER || 5),
+          sinceLastForceMs: lastForcedReconnect ? Date.now() - lastForcedReconnect : Infinity
+        })
+        if (action === 'force-reconnect') {
+          consecutiveSendFailures = 0
+          forceFreshConnection('Replies keep failing to send while the connection looks ready')
+        }
+      }
       throw error
     }
   }
@@ -794,6 +1013,7 @@ function startChannelFollowRetry() {
   }, 10 * 60 * 1000)
 }
 
+const enrollInFlight = new Set()
 async function autoEnrollPrivateContact(message, jid) {
   const groupJid = (AUTO_ENROLL_GROUP_JID.trim() || resolvedInviteGroupJid)
   if (!groupJid || message?.key?.fromMe || isGroup(jid) || jid === 'status@broadcast') return
@@ -885,6 +1105,36 @@ function menuProfileText(menuConfig, requester) {
   ].join('\n')
 }
 
+let startupNoticeSent = false
+async function sendStartupNotice() {
+  // Once per bot start (not on every reconnect, which would spam the
+  // deployer), with the next image from the menu rotation.
+  if (startupNoticeSent) return
+  if (String(process.env.STARTUP_NOTICE || '').toLowerCase() === 'off') return
+  const recipient = deployerJid()
+  if (!recipient || !socket) return
+  startupNoticeSent = true
+  const caption = [
+    '✅ *White MD is now running*',
+    '',
+    `🤖 *Bot:* ${BOT_NAME}`,
+    `📱 *Number:* +${recipient.split('@')[0]}`,
+    `⚡ *Prefix:* ${commandPrefix}`,
+    `🌐 *Mode:* ${getBotMode()}`,
+    '',
+    `Send ${commandPrefix}menu to open the menu.`
+  ].join('\n')
+  try {
+    const media = await menuMediaFor(loadMenu())
+    if (media.video) await socket.sendMessage(recipient, { video: media.video, caption })
+    else if (media.image) await socket.sendMessage(recipient, { image: media.image, caption })
+    else await socket.sendMessage(recipient, { text: caption })
+  } catch (error) {
+    startupNoticeSent = false
+    throw error
+  }
+}
+
 function menuInfoText(menuConfig, requester) {
   const labels = menuConfig.metadataLabels
   const lines = [
@@ -908,40 +1158,54 @@ function menuCategoryRows(menuConfig) {
     }))
 }
 
-// Stops a slow WhatsApp lookup from blocking the menu forever.
-function withTimeout(promise, ms, label) {
-  let timer
-  return Promise.race([
-    Promise.resolve(promise).finally(() => clearTimeout(timer)),
-    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms) })
-  ])
+const menuImageCache = new Map()
+function readMenuImage(file) {
+  let stamp = ''
+  try { const stat = fs.statSync(file); stamp = `${stat.mtimeMs}:${stat.size}` } catch { return fs.readFileSync(file) }
+  const hit = menuImageCache.get(file)
+  if (hit && hit.stamp === stamp) return hit.buffer
+  const buffer = fs.readFileSync(file)
+  menuImageCache.set(file, { stamp, buffer })
+  while (menuImageCache.size > 12) menuImageCache.delete(menuImageCache.keys().next().value)
+  return buffer
 }
 
 async function menuMediaFor(menuConfig) {
   const customMenu = dataPath('menu-custom.jpeg')
-  if (fs.existsSync(customMenu)) return { image: fs.readFileSync(customMenu) }
-  const customMenuUrl = getMenuImageUrl(menuConfig)
-  if (customMenuUrl) {
-    const isVideo = /\.(mp4|webm|mov|mkv)(?:[?#].*)?$/i.test(customMenuUrl)
-    return isVideo ? { video: { url: customMenuUrl } } : { image: { url: customMenuUrl } }
-  }
+  if (fs.existsSync(customMenu)) return { image: readMenuImage(customMenu) }
   const settings = loadSettings()
-  const localPool = (Array.isArray(menuConfig.menuLocalMedia) ? menuConfig.menuLocalMedia : [])
-    .filter((file) => typeof file === 'string' && /^menu-[1-9]\d*\.jpeg$/.test(file))
-    .map((file) => path.join(__dirname, '..', 'assets', file)).filter((file) => fs.existsSync(file))
-  if (localPool.length) {
-    const index = Number.isInteger(settings.menuLocalIndex) ? settings.menuLocalIndex : 0
-    const image = fs.readFileSync(localPool[((index % localPool.length) + localPool.length) % localPool.length])
-    settings.menuLocalIndex = (index + 1) % localPool.length
+  const localFile = (name) => path.join(__dirname, '..', 'assets', name)
+  const entryToPool = (entry) => {
+    if (typeof entry !== 'string') return null
+    if (/^https?:\/\//i.test(entry)) return { url: entry }
+    const local = entry.match(/^local:(menu-[1-9]\d*\.jpeg)$/)
+    if (local && fs.existsSync(localFile(local[1]))) return { file: localFile(local[1]) }
+    return null
+  }
+  const savedPool = Array.isArray(settings.menuImages) ? settings.menuImages.map(entryToPool).filter(Boolean) : []
+  const singleImage = typeof settings.menuImage === 'string' && settings.menuImage ? entryToPool(settings.menuImage) : null
+  const defaultPool = [
+    ...(Array.isArray(menuConfig?.menuMedia) ? menuConfig.menuMedia : []),
+    ...(Array.isArray(menuConfig?.menuLocalMedia) ? menuConfig.menuLocalMedia.map((file) => `local:${file}`) : [])
+  ].map(entryToPool).filter(Boolean)
+  // Saved rotation wins, then a single .setmenuimage picture, then the
+  // default rotation: owner's linked photos + bundled photos together.
+  const pool = savedPool.length ? savedPool : (singleImage ? [singleImage] : defaultPool)
+  if (pool.length) {
+    const index = Number.isInteger(settings.menuRotationIndex) ? settings.menuRotationIndex : 0
+    const selected = pool[((index % pool.length) + pool.length) % pool.length]
+    settings.menuRotationIndex = (index + 1) % pool.length
     saveSettings(settings)
-    return { image }
+    if (selected.file) return { image: readMenuImage(selected.file) }
+    const isVideo = /\.(mp4|webm|mov|mkv)(?:[?#].*)?$/i.test(selected.url)
+    return isVideo ? { video: { url: selected.url } } : { image: { url: selected.url } }
   }
   const localMenu = path.join(__dirname, '..', 'assets', 'menu-local.jpeg')
-  if (fs.existsSync(localMenu)) return { image: fs.readFileSync(localMenu) }
+  if (fs.existsSync(localMenu)) return { image: readMenuImage(localMenu) }
   const profileJid = (socket.user?.id || botJid).replace(/:\d+(?=@)/, '')
   if (profileJid) {
     try {
-      return { image: { url: await withTimeout(socket.profilePictureUrl(profileJid, 'image'), 5000, 'Profile photo') } }
+      return { image: { url: await withTimeout(socket.profilePictureUrl(profileJid, 'image'), 2500, 'Profile photo') } }
     } catch (error) {
       logger.debug({ err: error }, 'Bot profile photo unavailable; using configured menu image')
     }
@@ -990,13 +1254,13 @@ async function sendMenuStyleChoice(jid = ownDmJid(), { connected = false } = {})
   const active = MENU_STYLE_NAMES[getMenuStyle()]
   const text = `${connected ? `*${BOT_NAME} is connected ✅*\n\n` : ''}✦ *AVAILABLE MENU STYLES* ✦\n\n*Active:* ${active} 👑\n*Total:* 4 styles\n\n*1* – Buttons\n*2* – List\n*3* – Reply with number\n*4* – iPhone · Photo & categories\n\nTap a style below, or reply 1, 2, 3 or 4. You can also send ${commandPrefix}menustyle iphone.`
   try {
-    await sendButtons(socket, jid, {
+    await withTimeout(sendButtons(socket, jid, {
       text,
       footer: `${BOT_NAME} • Menu style picker`,
       image: await menuHeaderImage(loadMenu()),
       list: { title: '🎨 Choose style', sectionTitle: 'Menu styles', rows: [
         { id: `${commandPrefix}menustyle 1`, title: 'Buttons', description: 'Photo menu with tap buttons' },
-        { id: `${commandPrefix}menustyle 2`, title: 'List', description: 'Photo menu plus a pop-up category list' },
+        { id: `${commandPrefix}menustyle 2`, title: 'List', description: 'Catalog card, See all options, Menu/Info/Live games' },
         { id: `${commandPrefix}menustyle 3`, title: 'Reply with number', description: 'Works on every phone' },
         { id: `${commandPrefix}menustyle 4`, title: 'iPhone', description: 'Photo, category picker, Ping and Owner (default)' }
       ] },
@@ -1005,9 +1269,9 @@ async function sendMenuStyleChoice(jid = ownDmJid(), { connected = false } = {})
         { id: `${commandPrefix}ping`, text: '🤖 System stats' }
       ],
       contextInfo: menuContext()
-    }, { noFallback: true, quoted: verifiedQuote() })
+    }, { noFallback: true, quoted: verifiedQuote() }), 15000, 'Menu style picker')
   } catch (error) {
-    logger.debug({ err: error }, 'Style picker buttons failed; sending text')
+    logger.warn({ err: error }, 'Style picker buttons failed; sending text picker')
     await socket.sendMessage(jid, { text: menuStyleChoiceText() })
   }
 }
@@ -1019,7 +1283,7 @@ async function resolveMenuChannel() {
   if (resolvedChannel || typeof socket?.newsletterMetadata !== 'function') return resolvedChannel
   try {
     const code = menuChannelUrl(loadMenu()).split('/channel/').pop().split(/[?/]/)[0]
-    const meta = await withTimeout(socket.newsletterMetadata('invite', code), 5000, 'Channel lookup')
+    const meta = await withTimeout(socket.newsletterMetadata('invite', code), 2500, 'Channel lookup')
     const id = meta?.id || meta?.jid
     if (id) resolvedChannel = { jid: id, name: meta?.name || meta?.thread_metadata?.name?.text || BOT_NAME }
   } catch (error) {
@@ -1037,18 +1301,18 @@ function menuContext() {
 async function menuHeaderImage(menuConfig) {
   // The bot's own picture in assets/menu-local.jpeg is used first: no internet lookup needed.
   const customMenu = dataPath('menu-custom.jpeg')
-  if (fs.existsSync(customMenu)) return fs.readFileSync(customMenu)
+  if (fs.existsSync(customMenu)) return readMenuImage(customMenu)
   try {
     const media = await menuMediaFor(menuConfig)
     if (Buffer.isBuffer(media.image)) return media.image
     if (media.image?.url) {
-      const response = await fetch(media.image.url, { signal: AbortSignal.timeout(10000) })
+      const response = await fetch(media.image.url, { signal: AbortSignal.timeout(4000) })
       if (response.ok) return Buffer.from(await response.arrayBuffer())
     }
   } catch (error) {
     logger.debug({ err: error }, 'Menu picture link failed; using the built-in picture')
   }
-  return fs.readFileSync(path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg'))
+  return readMenuImage(path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg'))
 }
 
 // Buttons style: one card with the picture, bot details and buttons, like a native app.
@@ -1074,31 +1338,83 @@ async function sendButtonMenu(jid, requester) {
   menuReplyChats.set(jid, Date.now())
 }
 
+// List style: one catalog-style card like the reference screenshots — own menu picture on
+// top, the Informação / ThankTo / Menu List tree as the body, a "See all options" pick-list
+// of this bot's categories underneath, and Menu / Info / Live games buttons in the row below.
+// The verified order-card quote and forwarded-channel header come from menuQuote/menuContext.
+async function sendListMenu(jid, requester) {
+  await resolveMenuChannel()
+  const menuConfig = loadMenu()
+  const categories = Object.keys(menuConfig.categories)
+    .filter((category) => Array.isArray(menuConfig.categories[category]) && menuConfig.categories[category].length)
+    .map((category) => ({ label: categoryLabel(category), count: menuConfig.categories[category].length }))
+  const total = categories.reduce((sum, category) => sum + category.count, 0)
+  const text = referenceListMenu({
+    name: BOT_NAME,
+    ownerName: menuConfig.ownerName,
+    prefix: commandPrefix,
+    version: require('../package.json').version,
+    library: menuConfig.library,
+    categories,
+    total,
+    intro: menuConfig.intro
+  })
+  await sendButtons(socket, jid, {
+    text,
+    title: BOT_NAME,
+    footer: `${BOT_NAME} • ${menuConfig.library}`,
+    image: await menuHeaderImage(menuConfig),
+    list: { title: 'See all options', sectionTitle: 'Select Command Category', rows: menuCategoryRows(menuConfig) },
+    buttons: [
+      { id: `${commandPrefix}menu`, text: '☰ Menu' },
+      { id: `${commandPrefix}botinfo`, text: 'ℹ️ Info' },
+      { id: `${commandPrefix}blackjack`, text: '🎴 Live games' }
+    ],
+    contextInfo: menuContext()
+  }, { noFallback: true, quoted: menuQuote('WhatsApp Business', BOT_NAME) })
+  menuReplyChats.set(jid, Date.now())
+}
+
 // One message: the menu picture, the short bot details, the category pick-list and the buttons.
 // The commands of a category are shown only after that category is picked.
 async function sendMenu(jid, requester, { forceText = false } = {}) {
   if (!forceText && getMenuStyle() === 'iphone') {
-    const menuConfig = loadMenu()
-    const total = Object.values(menuConfig.categories).reduce((sum, entries) => sum + (Array.isArray(entries) ? entries.length : 0), 0)
-    const text = iphoneMenu({ name: BOT_NAME, stats: liveMenuStats(menuConfig, requester, total) })
-    await sendButtons(socket, jid, {
-      text, image: await menuHeaderImage(menuConfig), footer: BOT_NAME,
-      list: { title: 'Select category', sectionTitle: 'Select Command Category', rows: menuCategoryRows(menuConfig) },
-      buttons: [
-        { id: `${commandPrefix}ping`, text: '⚡ Ping' },
-        { id: `${commandPrefix}owner`, text: '👑 Owner' }
-      ]
-    }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
-    menuReplyChats.set(jid, Date.now())
-    return
+    try {
+      const menuConfig = loadMenu()
+      const total = Object.values(menuConfig.categories).reduce((sum, entries) => sum + (Array.isArray(entries) ? entries.length : 0), 0)
+      const text = iphoneMenu({ name: BOT_NAME, stats: liveMenuStats(menuConfig, requester, total) })
+      await withTimeout(sendButtons(socket, jid, {
+        text, image: await menuHeaderImage(menuConfig), footer: BOT_NAME,
+        list: { title: 'Select category', sectionTitle: 'Select Command Category', rows: menuCategoryRows(menuConfig) },
+        buttons: [
+          { id: `${commandPrefix}ping`, text: '⚡ Ping' },
+          { id: `${commandPrefix}owner`, text: '👑 Owner' }
+        ]
+      }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) }), 15000, 'iPhone menu')
+      menuReplyChats.set(jid, Date.now())
+      return
+    } catch (error) {
+      // Buttons/list/number styles already fell back; iPhone (the default)
+      // threw, so .menu looked broken. Fall through to the photo menu.
+      logger.warn({ err: error }, 'iPhone menu failed; sending the photo menu instead')
+    }
   }
   if (!forceText && getMenuStyle() === 'buttons') {
     try {
-      await withTimeout(sendButtonMenu(jid, requester), 30000, 'Button menu')
+      await withTimeout(sendButtonMenu(jid, requester), 15000, 'Button menu')
       logger.info({ jid }, 'Button menu sent')
       return
     } catch (error) {
       logger.warn({ err: error }, 'Button menu failed; sending the photo menu instead')
+    }
+  }
+  if (!forceText && getMenuStyle() === 'list') {
+    try {
+      await withTimeout(sendListMenu(jid, requester), 15000, 'List menu')
+      logger.info({ jid }, 'List menu sent')
+      return
+    } catch (error) {
+      logger.warn({ err: error }, 'List menu failed; sending the photo menu instead')
     }
   }
   await resolveMenuChannel()
@@ -1124,7 +1440,7 @@ async function sendMenu(jid, requester, { forceText = false } = {}) {
   } catch (error) {
     logger.warn({ err: error }, 'Menu media link failed; using the built-in menu picture')
     try {
-      const fallback = fs.readFileSync(path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg'))
+      const fallback = readMenuImage(path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg'))
       await socket.sendMessage(jid, { image: fallback, caption: text, contextInfo: ctx }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
     } catch (fallbackError) {
       logger.warn({ err: fallbackError }, 'Built-in menu picture failed; sending the menu as text')
@@ -1176,28 +1492,34 @@ async function sendCategory(jid, requested) {
   const commands = Array.isArray(menuConfig.categories[category]) ? menuConfig.categories[category] : []
   await sendButtons(socket, jid, {
     text: menuCategoryText(menuConfig.categories, category),
+    footer: `${BOT_NAME} • ${categoryLabel(category)}`,
     list: {
-      title: 'Run a command',
+      title: 'See all options',
       sectionTitle: categoryLabel(category),
       rows: commands.map((entry) => {
         const name = String(entry).trim().split(/\s+/)[0]
         return { id: `${commandPrefix}${name}`, title: `${commandPrefix}${name}`, description: plugins.get(name.toLowerCase())?.description || '' }
       })
     },
-    buttons: [{ id: `${commandPrefix}menu`, text: '⬅️ Menu' }]
-  })
+    buttons: [
+      { id: `${commandPrefix}menu`, text: '☰ Menu' },
+      { id: `${commandPrefix}botinfo`, text: 'ℹ️ Info' },
+      { id: `${commandPrefix}blackjack`, text: '🎴 Live games' }
+    ],
+    contextInfo: menuContext()
+  }, { quoted: menuQuote('WhatsApp Business', BOT_NAME) })
 }
 
 // ── Loading animations ─────────────────────────────────────────────
-// Circle spinner for normal commands, three typing dots for AI replies. Both live in one
-// placeholder message that is removed when the command finishes.
-const SPINNER = ['◐', '◓', '◑', '◒']
-const DOTS = ['●○○', '○●○', '○○●', '○●○']
+// Circle spinner while the command list / a live game is prepared, three typing dots for
+// AI replies, and a composing (typing) presence for every command. The placeholder lives
+// in one message that is removed when the command finishes. Frame wording is in
+// src/lib/loading.js; presence is throttled per chat so it never becomes background spam.
 const AI_COMMAND_RE = /(^ai$|gpt|gemini|llama|mistral|grok|chatbot|openrouter|deepseek|bard|claude|copilot|^ais$|^aiv$|ai-search|simi)/i
 
 // Every frame is a real message edit, so they are kept few and slow: fast edits are what
 // gets a number throttled by WhatsApp.
-function animateMessage(jid, key, frame, { intervalMs = 3000, maxFrames = 6 } = {}) {
+function animateMessage(jid, key, frame, { intervalMs = 4000, maxFrames = 4 } = {}) {
   let i = 1
   let stopped = false
   const timer = setInterval(() => {
@@ -1208,37 +1530,61 @@ function animateMessage(jid, key, frame, { intervalMs = 3000, maxFrames = 6 } = 
   return { stop() { stopped = true; clearInterval(timer) } }
 }
 
-function startCommandLoader(jid, quoted, command, plugin) {
+function startCommandLoader(jid, quoted, command, plugin, { immediate = false } = {}) {
   const isAi = AI_COMMAND_RE.test(command) || String(plugin?.category || '').toLowerCase() === 'ai'
   let key = null
   let anim = null
   let done = false
   let typing = null
-  if (isAi && !backgroundQuiet()) {
+  let typingShown = false
+  let expiry = null
+  // Typing presence for every command, at most one fresh signal per chat every 10 seconds
+  // (the shared presence throttle), and never while WhatsApp is rate-limiting this number.
+  if (!backgroundQuiet() && presenceThrottle.allow(jid)) {
+    typingShown = true
     socket.sendPresenceUpdate('composing', jid).catch(() => {})
     typing = setInterval(() => { if (!backgroundQuiet()) socket.sendPresenceUpdate('composing', jid).catch(() => {}) }, 10000)
   }
-  // Only show the placeholder when the command takes longer than a moment.
+  // The typing presence above is the instant feedback. The placeholder itself
+  // only appears if preparing takes a moment, so a fast menu stays one message
+  // instead of placeholder + menu + delete (extra traffic that invites throttling).
   const delay = setTimeout(async () => {
     if (done || backgroundQuiet()) return
-    const frame = isAi ? (i) => `${DOTS[i % DOTS.length]}  _${BOT_NAME} is typing..._` : (i) => `${SPINNER[i % SPINNER.length]}  _Loading ${commandPrefix}${command}..._`
+    const frame = (i) => loadingText({ command, botName: BOT_NAME, prefix: commandPrefix, frame: i, isAi })
     try {
       const sent = await socket.sendMessage(jid, { text: frame(0) }, { quoted })
       key = sent?.key || null
       if (done && key) { socket.sendMessage(jid, { delete: key }).catch(() => {}); return }
-      if (key) anim = animateMessage(jid, key, frame)
+      if (key) {
+        anim = animateMessage(jid, key, frame)
+        // A command that hangs forever must not leave a loading message behind.
+        expiry = setTimeout(() => { if (!done && key) socket.sendMessage(jid, { delete: key }).catch(() => {}) }, 30000)
+        expiry.unref?.()
+      }
     } catch {}
-  }, 700)
+  }, immediate ? 350 : 500)
   return {
     async stop() {
       if (done) return
       done = true
       clearTimeout(delay)
+      if (expiry) clearTimeout(expiry)
       if (typing) clearInterval(typing)
       if (anim) anim.stop()
-      if (isAi) socket.sendPresenceUpdate('paused', jid).catch(() => {})
-      if (key) await socket.sendMessage(jid, { delete: key }).catch(() => {})
+      if (typingShown) socket.sendPresenceUpdate('paused', jid).catch(() => {})
+      // Deleting the placeholder must not hold the chat queue hostage.
+      if (key) socket.sendMessage(jid, { delete: key }).catch(() => {})
     }
+  }
+}
+
+// Runs a menu/category send behind the loading placeholder + typing presence above.
+async function withMenuLoader(jid, quoted, command, send) {
+  const loader = startCommandLoader(jid, quoted, command, null, { immediate: true })
+  try {
+    return await send()
+  } finally {
+    await loader.stop()
   }
 }
 
@@ -1247,9 +1593,15 @@ async function handleMessage(message) {
   if (!jid) return
 
   if (isStatusMessage(message)) {
-    if (message.key.fromMe) return
+    if (message.key.fromMe || !isFreshStatus(message)) return
+    learnSenderNumber(message)
     if (isAutoViewStatusEnabled()) {
       const readKey = statusReadKey(message)
+      // View receipts need the poster's phone-number JID; a hidden LID
+      // participant silently fails to register as a view.
+      if (readKey && isLid(readKey.participant)) {
+        readKey.participant = message.key.participantPn || pnForJid(readKey.participant) || readKey.participant
+      }
       if (!readKey) {
         logger.warn({
           statusId: message.key.id,
@@ -1258,57 +1610,31 @@ async function handleMessage(message) {
           participant: message.key.participant || message.key.participantAlt || message.participant
         }, 'Cannot mark status as viewed because its receipt key is incomplete')
       } else {
-        try {
-          await socket.readMessages([readKey])
-          logger.info({ statusId: readKey.id, statusKind: message.statusKind || 'personal' }, 'Automatically marked status as viewed')
-        } catch (error) {
-          logger.warn({ err: error, statusId: readKey.id, participant: readKey.participant, statusKind: message.statusKind }, 'Automatic status view failed')
-        }
+        statusAutomation.enqueueView(readKey)
       }
     }
-    if (isPersonalStatus(message) && isAutoLikeStatusEnabled() && !backgroundQuiet() &&
-      statusLikeThrottle.allow(message.key.participant || message.key.remoteJid)) {
-      try {
-        // The reaction must be addressed to the person who posted the status;
-        // WhatsApp drops one sent to the status broadcast address itself.
-        const poster = message.key.participant || message.key.remoteJid
-        const me = socket.user?.id ? `${String(socket.user.id).split(':')[0].split('@')[0]}@s.whatsapp.net` : null
-        // Status reactions go to the status broadcast with the poster in statusJidList;
-        // if that fails, fall back to reacting in the poster's chat.
-        try {
-          await socket.sendMessage('status@broadcast', {
-            react: { text: getStatusEmoji(), key: message.key }
-          }, { statusJidList: [poster, me].filter(Boolean) })
-        } catch (inner) {
-          await socket.sendMessage(poster, { react: { text: getStatusEmoji(), key: message.key } })
-        }
-      } catch (error) {
-        logger.debug({ err: error }, 'Automatic status reaction failed')
-      }
+    if (isPersonalStatus(message) && isAutoLikeStatusEnabled() && (message.key.participant || message.key.participantAlt)) {
+      const rawPoster = message.key.participant || message.key.participantAlt
+      const poster = (isLid(rawPoster)
+        ? (message.key.participantPn || pnForJid(rawPoster) || rawPoster)
+        : rawPoster)
+      statusAutomation.enqueueReaction({
+        key: { ...message.key, remoteJid: 'status@broadcast', participant: poster, fromMe: false },
+        poster
+      })
     }
     return
   }
 
   if (!message.message) return
 
-  // At most one typing/recording signal per chat every 10 seconds, however busy the chat is.
+  // At most one typing/recording signal per chat every 10 seconds, however busy
+  // the chat is. Fire-and-forget: presence must never delay the actual reply,
+  // and the indicator expires on its own without a second "paused" update.
   const showPresence = !message.key.fromMe && (isAutoRecordEnabled() || isAutoTypeEnabled()) && !backgroundQuiet() && presenceThrottle.allow(jid)
-  if (isAutoRecordEnabled() && showPresence) {
-    try {
-      await socket.sendPresenceUpdate('recording', jid)
-      setTimeout(() => socket.sendPresenceUpdate('paused', jid).catch(() => {}), 5000)
-    } catch (error) {
-      logger.debug({ err: error, jid }, 'Auto-record presence update failed')
-    }
-  }
-
-  if (isAutoTypeEnabled() && showPresence) {
-    try {
-      await socket.sendPresenceUpdate('composing', jid)
-      setTimeout(() => socket.sendPresenceUpdate('paused', jid).catch(() => {}), 5000)
-    } catch (error) {
-      logger.debug({ err: error, jid }, 'Auto-type presence update failed')
-    }
+  if (showPresence) {
+    const kind = isAutoRecordEnabled() ? 'recording' : 'composing'
+    socket.sendPresenceUpdate(kind, jid).catch((error) => logger.debug({ err: error, jid }, 'Presence update failed'))
   }
 
   const text = getText(message)
@@ -1321,7 +1647,13 @@ async function handleMessage(message) {
     else consoleChat.incoming(`${senderName}${where}`, text)
   }
 
-  await autoEnrollPrivateContact(message, jid)
+  // Group enrollment involves extra WhatsApp calls; run it behind the reply.
+  if (!enrollInFlight.has(jid)) {
+    enrollInFlight.add(jid)
+    autoEnrollPrivateContact(message, jid)
+      .catch((error) => logger.debug({ err: error, jid }, 'Auto-enroll failed'))
+      .finally(() => enrollInFlight.delete(jid))
+  }
   if (!message.key.fromMe && !isGroup(jid)) rememberDmContact(jid)
 
   learnSenderNumber(message)
@@ -1338,18 +1670,19 @@ async function handleMessage(message) {
   await handleAfkMessage(socket, message, jid, text, commandPrefix).catch((err) => logger.debug({ err }, 'AFK handler error'))
   if (await handleAutoReply(socket, message, jid, text, commandPrefix).catch(() => false)) return
 
-  if (!isGroup(jid) && /^[1234]$/.test(text.trim()) && styleReplyPending(jid) && isOwnerMessage(message, jid)) {
+  if (!isGroup(jid) && /^[1234]$/.test(text.trim()) && styleReplyPending(jid) &&
+      (ownerOrSudo || isOwnerMessage(await messageForCommands(message, jid), jid))) {
     const style = MENU_STYLES[text.trim()]
     setMenuStyle(style)
     menuStyleChoicePending = null
     await socket.sendMessage(jid, { text: `✅ Menu style set to *${MENU_STYLE_NAMES[style]}*.` })
-    await sendMenu(jid, requesterJid(message, jid))
+    await withMenuLoader(jid, message, 'menu', () => sendMenu(jid, requesterJid(message, jid)))
     return
   }
 
   const numberedCategory = menuNumberCategory(jid, text)
   if (numberedCategory && !(getBotMode() === 'private' && !isOwnerMessage(message, jid))) {
-    await sendCategory(jid, numberedCategory)
+    await withMenuLoader(jid, message, 'category:', () => sendCategory(jid, numberedCategory))
     return
   }
 
@@ -1403,7 +1736,7 @@ async function handleMessage(message) {
   }
 
   if (command.startsWith('category:')) {
-    await sendCategory(jid, command.slice('category:'.length))
+    await withMenuLoader(jid, message, command, () => sendCategory(jid, command.slice('category:'.length)))
     return
   }
 
@@ -1415,7 +1748,7 @@ async function handleMessage(message) {
     const caption = `🪐 *${tiny('Live Server Monitor')}*\n⚡ ${latency} ms · ⏱️ ${formatUptime(process.uptime())}`
     if (card.image) await socket.sendMessage(jid, { image: card.image, caption, contextInfo: menuContext() }, { quoted: message })
     else await socket.sendMessage(jid, { text: card.text, contextInfo: menuContext() }, { quoted: message })
-    if (notice?.key) await socket.sendMessage(jid, { text: `✅ ${tiny('Pong')}! ${latency} ms`, edit: notice.key }).catch(() => {})
+    if (notice?.key) socket.sendMessage(jid, { text: `✅ ${tiny('Pong')}! ${latency} ms`, edit: notice.key }).catch(() => {})
     return
   }
 
@@ -1424,7 +1757,9 @@ async function handleMessage(message) {
     const notice = await socket.sendMessage(jid, { text: `${SPINNER[0]} _Calculating latency..._` }, { quoted: message })
     const spin = notice?.key ? animateMessage(jid, notice.key, (i) => `${SPINNER[i % SPINNER.length]} _Calculating latency..._`) : null
     const latency = Date.now() - started
-    const card = await buildPingCard(latency, BOT_NAME, { animated: true })
+    // Animated ping renders 12 frames + an ffmpeg video; that made .ping the
+    // slowest command on the bot. Static card unless PING_ANIMATED=on.
+    const card = await buildPingCard(latency, BOT_NAME, { animated: String(process.env.PING_ANIMATED || '').toLowerCase() === 'on' })
     if (spin) spin.stop()
     const extra = { contextInfo: menuContext() }
     const liveCaption = (i) => `${SPINNER[i % SPINNER.length]} *${BOT_NAME}* · LIVE\n⚡ ${latency} ms · ⏱️ ${formatUptime(process.uptime())}`
@@ -1432,9 +1767,7 @@ async function handleMessage(message) {
     if (card.video) sent = await socket.sendMessage(jid, { video: card.video, gifPlayback: true, caption: liveCaption(0), ...extra }, { quoted: message })
     else if (card.image) sent = await socket.sendMessage(jid, { image: card.image, caption: liveCaption(0), ...extra }, { quoted: message })
     else sent = await socket.sendMessage(jid, { text: card.text, ...extra }, { quoted: message })
-    if (notice?.key) await socket.sendMessage(jid, { text: `✅ Pong! ${latency} ms`, edit: notice.key }).catch(() => {})
-    // Keep the caption ticking for a short while so the ping looks live.
-    if (sent?.key && (card.video || card.image)) animateMessage(jid, sent.key, liveCaption, { intervalMs: 3000, maxFrames: 5 })
+    if (notice?.key) socket.sendMessage(jid, { text: `✅ Pong! ${latency} ms`, edit: notice.key }).catch(() => {})
     return
   }
 
@@ -1452,7 +1785,7 @@ async function handleMessage(message) {
         prefix: commandPrefix,
         text,
         isOwner: ownerOrSudo,
-        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, isAutoViewStatusEnabled, setAutoLikeStatus, isAutoLikeStatusEnabled, setStatusEmoji, getStatusEmoji, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, isCommandRegistered: (name) => plugins.has(String(name || '').toLowerCase()), runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
+        config: { botName: BOT_NAME, ownerNumber: OWNER_NUMBER, isOwner: ownerOrSudo, setPrefix, setMenuImage, addMenuImage, getMenuImages, setChatGPTAuto, setAutoRecord, setAutoType, setAutoViewStatus, isAutoViewStatusEnabled, setAutoLikeStatus, isAutoLikeStatusEnabled, setStatusEmoji, getStatusEmoji, setAntiViewOnce, isAntiViewOnceEnabled, setAntiDelete, isAntiDeleteEnabled, getOwnerInboxJid: ownerInboxJid, getViewOnceRecipientJids: viewOnceRecipientJids, requestPairingCode: (number) => requestPairingCode(number, { waitMs: 15000 }), getBotMode, setBotMode, setCommandDisabled, getDisabledCommands, addCustomFunction, removeCustomFunction, listCustomFunctions, isCommandRegistered: (name) => plugins.has(String(name || '').toLowerCase()), runConnectionAutomation, getAutomationState: () => ({ ...automationState }) },
         logger
       })
       logger.info({ command, plugin: plugin.__filename, from: jidToNumber(jid), group: isGroup(jid) }, 'Plugin handled')
@@ -1488,22 +1821,39 @@ async function handleMessage(message) {
       }, { quoted: verifiedQuote() })
       break
     }
+    case 'health':
+    case 'botstatus': {
+      if (!ownerOrSudo) break
+      const ago = (at) => (at ? `${Math.round((Date.now() - at) / 1000)}s ago` : 'never')
+      await socket.sendMessage(jid, {
+        text: `🩺 *${BOT_NAME} health*\n\n🔌 Connected: ${isReady ? 'yes' : `no (${connectionState})`}\n⏱️ Uptime: ${formatUptime(process.uptime())}\n📥 Last inbound: ${ago(lastInboundAt)}\n📤 Last reply sent: ${ago(lastReplyAt)}\n🔁 Watchdog reconnects: ${reconnectCount}\n🧵 Chat queue: ${chatQueue.size}\n🔐 Decrypt failures in a row: ${decryptFailures}\n⚠️ Send failures in a row: ${consecutiveSendFailures}\n🤫 Rate-limit quiet remaining: ${Math.max(0, Math.round((quietUntil - Date.now()) / 1000))}s\n💾 Memory: ${Math.round(process.memoryUsage().rss / 1048576)} MB`
+      }, { quoted: message })
+      break
+    }
     case 'menu':
     case 'help':
-      await sendMenu(jid, requesterJid(message, jid))
+      await withMenuLoader(jid, message, command, () => sendMenu(jid, requesterJid(message, jid)))
       break
     case 'menutext':
     case 'allmenu':
-      await sendMenu(jid, requesterJid(message, jid), { forceText: true })
+      await withMenuLoader(jid, message, command, () => sendMenu(jid, requesterJid(message, jid), { forceText: true }))
       break
     case 'menustyle': {
-      if (!isOwnerMessage(message, jid)) break
-      const pick = resolveMenuStyle(args[0])
-      if (pick) {
-        setMenuStyle(pick)
+      // Use the ownerOrSudo already computed for this message (it includes
+      // LID-resolved senders); re-checking the raw message here silently
+      // ignored the deployer whenever WhatsApp hid their number.
+      const decision = menustyleDecision({ isOwner: ownerOrSudo, arg: args[0] })
+      if (decision.action === 'deny') {
+        await socket.sendMessage(jid, {
+          text: `🔒 Only the bot owner/deployer can change the menu style.\n\nIf that is you, send ${commandPrefix}menustyle from the number the bot is linked to, or set OWNER_NUMBER to your number (digits with country code) in the Startup tab and restart.`
+        }, { quoted: message })
+        break
+      }
+      if (decision.action === 'set') {
+        setMenuStyle(decision.style)
         menuStyleChoicePending = null
-        await socket.sendMessage(jid, { text: `✅ Menu style set to *${MENU_STYLE_NAMES[pick]}*.` })
-        await sendMenu(jid, requesterJid(message, jid))
+        await socket.sendMessage(jid, { text: `✅ Menu style set to *${MENU_STYLE_NAMES[decision.style]}*.` })
+        await withMenuLoader(jid, message, 'menu', () => sendMenu(jid, requesterJid(message, jid)))
       } else {
         await sendMenuStyleChoice(jid)
       }
@@ -1597,31 +1947,127 @@ function scheduleReconnect({ conflict = false, restartRequired = false } = {}) {
   }, delayMs)
 }
 
-// Catches the rare case where the connection hangs without ever reporting that it closed.
+function forceFreshConnection(reason) {
+  if (sessionRecoveryTimer || shuttingDownBot) return
+  lastForcedReconnect = Date.now()
+  reconnectCount += 1
+  probeFailures = 0
+  consecutiveSendFailures = 0
+  if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null }
+  console.log(`\x1b[93m[WATCHDOG]\x1b[0m ${reason}; opening a fresh connection. The saved login is kept.`)
+  const oldSocket = socket
+  socket = null
+  isReady = false
+  pairing.detach()
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
+  disposeSocket(oldSocket)
+  scheduleReconnect()
+}
+
+// Catches the rare case where the connection hangs without ever reporting that it closed,
+// including a half-dead socket that still looks "ready" but delivers nothing.
+if (process.env.WHITE_MD_CHILD === '1') {
+  const parentPid = process.ppid
+  const orphanGuard = setInterval(() => {
+    if (process.ppid !== parentPid) {
+      console.warn('[WATCHDOG] Manager process is gone; exiting so this login is not duplicated by the next manager.')
+      process.exit(1)
+    }
+  }, 15000)
+  orphanGuard.unref()
+}
 const stabilityWatchdog = setInterval(() => {
   if (shuttingDownBot) return
+  // Prune small per-chat state so weeks of uptime cannot grow it without bound.
+  const nowMs = Date.now()
+  for (const [jid, sentAt] of menuReplyChats) if (nowMs - sentAt > MENU_REPLY_WINDOW_MS) menuReplyChats.delete(jid)
+  if (viewOnceHandled.size > 2000) viewOnceHandled.clear()
+  if (isReady && sessionLinked && socket && !probeInFlight) {
+    // Silence is measured from the last thing WhatsApp actually sent us.
+    // A successful probe used to reset this clock, so a socket that answered
+    // pings but delivered no messages was never reconnected.
+    const inboundSilenceMs = nowMs - Math.max(lastInboundAt, lastOpenAt)
+    const action = silentDeathAction({
+      linked: sessionLinked,
+      online: isReady,
+      silenceMs: inboundSilenceMs,
+      inboundSilenceMs,
+      probeFailures,
+      silenceAfterMs: Number(process.env.SILENT_PROBE_AFTER_MS || 5 * 60000),
+      inboundReconnectAfterMs: Number(process.env.INBOUND_SILENCE_RECONNECT_MS ?? 60 * 60000),
+      messageSilenceMs: nowMs - Math.max(lastMessageAt, lastOpenAt),
+      messageReconnectAfterMs: (() => {
+        const base = Number(process.env.MESSAGE_SILENCE_RECONNECT_MS ?? 30 * 60000)
+        return base > 0 ? base + sessionJitterMs(SESSION_STORE_KEY, Number(process.env.MESSAGE_SILENCE_JITTER_MS ?? 10 * 60000)) : base
+      })()
+    })
+    if (action === 'force-reconnect') {
+      forceFreshConnection('WhatsApp stopped answering probes while looking connected')
+      return
+    }
+    if (action === 'reconnect-inbound-silence') {
+      forceFreshConnection(`No messages or events from WhatsApp for ${Math.round(inboundSilenceMs / 60000)} minutes while looking connected`)
+      return
+    }
+    if (action === 'reconnect-message-silence') {
+      // Events (presence/receipts) still arrive but no real message has for
+      // a long window: the classic zombie socket that shows active in
+      // Linked Devices yet never answers. Fresh connection, login kept.
+      forceFreshConnection(`No incoming messages for ${Math.round((nowMs - Math.max(lastMessageAt, lastOpenAt)) / 60000)} minutes while looking connected (zombie socket)`)
+      return
+    }
+    if (action === 'probe' && nowMs - lastProbeAt >= 60000) {
+      lastProbeAt = nowMs
+      probeInFlight = true
+      const probing = socket
+      let probeTimer
+      Promise.race([
+        // Wrapped so a synchronous throw cannot latch probeInFlight forever.
+        Promise.resolve().then(() => probing.query({ tag: 'iq', attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping' }] })),
+        new Promise((_, reject) => { probeTimer = setTimeout(() => reject(new Error('probe timeout')), 10000); probeTimer.unref?.() })
+      ]).then(() => {
+        if (socket === probing) { probeFailures = 0; lastProbeOkAt = Date.now() }
+      }).catch((error) => {
+        if (socket === probing) {
+          probeFailures++
+          logger.warn({ err: error, probeFailures }, 'WhatsApp silence probe failed')
+          console.log(`\x1b[93m[WATCHDOG]\x1b[0m Silence probe failed (${probeFailures}/2): ${error?.message || error}`)
+        }
+      }).finally(() => { clearTimeout(probeTimer); probeInFlight = false })
+    }
+  }
   if (isReady || !sessionLinked) { offlineSince = 0; return }
   const now = Date.now()
   if (!offlineSince) offlineSince = now
   const action = watchdogAction({ linked: sessionLinked, online: isReady, offlineMs: now - offlineSince, sinceLastForceMs: now - lastForcedReconnect })
   if (action === 'restart-process') {
-    console.log('\x1b[93m[WATCHDOG]\x1b[0m Offline for 15 minutes; restarting the bot for a clean connection. The saved login is kept.')
+    console.log('\x1b[93m[WATCHDOG]\x1b[0m Offline for 10 minutes; restarting the bot for a clean connection. The saved login is kept.')
     void saveSessionToDb().finally(() => process.exit(1))
     setTimeout(() => process.exit(1), 5000).unref()
   } else if (action === 'force-reconnect' && !sessionRecoveryTimer) {
-    lastForcedReconnect = now
-    console.log('\x1b[93m[WATCHDOG]\x1b[0m WhatsApp has been offline for a while; opening a fresh connection.')
-    const oldSocket = socket
-    socket = null
-    pairing.detach()
-    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null }
-    try { oldSocket?.end(undefined) } catch {}
-    scheduleReconnect()
+    forceFreshConnection('WhatsApp has been offline for a while')
   }
-}, 30000)
+}, 15000)
 stabilityWatchdog.unref()
 
-async function connectToWhatsApp() {
+// One visible line every few minutes so a silent death is obvious in panel
+// logs: if [HEARTBEAT] keeps printing but lastInbound keeps growing while
+// people are messaging the bot, WhatsApp stopped delivering to this socket.
+const HEARTBEAT_LOG_MS = Number(process.env.HEARTBEAT_LOG_MS ?? 5 * 60000)
+if (HEARTBEAT_LOG_MS > 0) {
+  const heartbeatLog = setInterval(() => {
+    if (shuttingDownBot) return
+    const ago = (at) => (at ? `${Math.round((Date.now() - at) / 1000)}s` : 'never')
+    console.log(`[HEARTBEAT] connected=${isReady} state=${connectionState} uptime=${formatUptime(process.uptime())} lastInbound=${ago(lastInboundAt)} ago lastMessage=${ago(lastMessageAt)} ago lastReply=${ago(lastReplyAt)} ago reconnects=${reconnectCount} queue=${chatQueue.size} decryptFailures=${decryptFailures} sendFailures=${consecutiveSendFailures} quietRemaining=${Math.max(0, Math.round((quietUntil - Date.now()) / 1000))}s mem=${Math.round(process.memoryUsage().rss / 1048576)}MB`)
+  }, HEARTBEAT_LOG_MS)
+  heartbeatLog.unref()
+}
+
+async function connectToWhatsAppOnce() {
+  const generation = ++connectGeneration
+  // Retire any previous socket before creating a new one so two sockets
+  // never share one login.
+  if (socket) { const old = socket; socket = null; isReady = false; disposeSocket(old) }
   latestQr = ''
   lastPairingError = ''
   const { state, saveCreds } = await useSafeMultiFileAuthState(AUTH_DIR)
@@ -1660,10 +2106,15 @@ async function connectToWhatsApp() {
     printQRInTerminal: false,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    connectTimeoutMs: 60000,
-    keepAliveIntervalMs: 25000,
+    connectTimeoutMs: 30000,
+    keepAliveIntervalMs: 20000,
+    // A hung query (group lookup, presence, send) fails in 20s instead of
+    // sitting silent for a minute while the bot looks switched off.
+    defaultQueryTimeoutMs: 20000,
+    retryRequestDelayMs: 250,
     generateHighQualityLinkPreview: false
   })
+  if (generation !== connectGeneration) { disposeSocket(currentSocket); return }
   socket = currentSocket
   pairing.attach(currentSocket, { isRegistered: () => isLinked(state.creds) })
   installConversationLogging()
@@ -1680,14 +2131,21 @@ async function connectToWhatsApp() {
   }
 
   currentSocket.ev.on('creds.update', async () => {
+    if (socket !== currentSocket) return
     await saveCreds()
     scheduleDbSave()
     scheduleRemoteBackup(logger)
   })
 
   currentSocket.ev.on('groups.update', (updates) => {
+    if (socket === currentSocket) lastInboundAt = Date.now()
     for (const update of updates || []) if (update?.id) groupCache.invalidate(update.id)
   })
+  // Any event from WhatsApp proves the inbound path is alive, not just
+  // messages.upsert; the watchdog's inbound-silence clock uses all of them.
+  for (const eventName of ['messages.update', 'message-receipt.update', 'presence.update', 'chats.update', 'contacts.update']) {
+    currentSocket.ev.on(eventName, () => { if (socket === currentSocket) lastInboundAt = Date.now() })
+  }
 
   currentSocket.ev.on('group-participants.update', async (event) => {
     if (event?.id) groupCache.invalidate(event.id)
@@ -1743,6 +2201,11 @@ async function connectToWhatsApp() {
       isReady = true
       sessionLinked = true
       lastOpenAt = Date.now()
+      lastProbeOkAt = lastOpenAt
+      lastInboundAt = lastOpenAt
+      lastMessageAt = lastOpenAt
+      probeFailures = 0
+      consecutiveSendFailures = 0
       reconnectAttempts = 0
       offlineSince = 0
       latestQr = ''
@@ -1762,6 +2225,7 @@ async function connectToWhatsApp() {
         socket.sendPresenceUpdate('available').catch(() => {})
       }, PRESENCE_INTERVAL_MS)
       runConnectionAutomation().catch((error) => logger.warn({ err: error }, 'Connection automation failed'))
+      sendStartupNotice().catch((error) => logger.warn({ err: error }, 'Startup notice failed'))
       try {
         // Ask once per linked number (the answer is saved with the session), not on every restart or redeploy.
         const saved = loadSettings()
@@ -1796,7 +2260,7 @@ async function connectToWhatsApp() {
         try {
           // Stop the old socket first. Waiting before removing auth state avoids
           // racing Baileys' in-flight retry/decryption tasks after device_removed.
-          oldSocket?.end(undefined)
+          disposeSocket(oldSocket)
         } catch (error) {
           logger.debug({ err: error }, 'Old WhatsApp socket was already closed')
         }
@@ -1821,6 +2285,7 @@ async function connectToWhatsApp() {
       }
 
       logger.warn({ statusCode, shouldReconnect }, 'WhatsApp connection closed')
+      console.log(`[DISCONNECT] code=${statusCode ?? 'unknown'} conflict=${isConflict} reconnect=${shouldReconnect} error=${errorText.slice(0, 120)}`)
       if (isConflict) {
         // A connection that lasted a while before being replaced starts the count again.
         conflictCount = lastOpenAt && Date.now() - lastOpenAt > 10 * 60000 ? 1 : conflictCount + 1
@@ -1830,9 +2295,12 @@ async function connectToWhatsApp() {
       } else if (lastOpenAt && Date.now() - lastOpenAt > 10 * 60000) {
         conflictCount = 0
       }
+      if (statusCode === 403) {
+        console.log('\x1b[91m[SESSION]\x1b[0m WhatsApp refused this connection (403). The number may be restricted or banned; waiting 5 minutes before trying again instead of hammering it.')
+      }
       if (shouldReconnect) {
         connectionState = 'reconnecting'
-        scheduleReconnect({ conflict: isConflict, restartRequired: statusCode === DisconnectReason.restartRequired })
+        scheduleReconnect({ conflict: isConflict || statusCode === 403, restartRequired: statusCode === DisconnectReason.restartRequired })
       }
     }
   })
@@ -1857,6 +2325,11 @@ async function connectToWhatsApp() {
   currentSocket.ev.on('messages.upsert', async ({ messages, type }) => {
     if (socket !== currentSocket) return
     lastInboundAt = Date.now()
+    // Only real incoming messages reset the zombie clock: history appends,
+    // own messages and statuses must not mask a dead message path.
+    if (type === 'notify' && (messages || []).some((m) => m?.message && !m?.key?.fromMe && !isStatusMessage(m))) {
+      lastMessageAt = Date.now()
+    }
     for (const message of messages) {
       try {
         if (message?.key?.fromMe) sentMessages.remember(message)
@@ -1874,14 +2347,27 @@ async function connectToWhatsApp() {
         // Each chat is handled in order, but one chat's slow command no longer delays the others.
         const queueKey = message?.key?.remoteJid || 'unknown'
         if (isStatusMessage(message)) {
-          chatQueue.run(queueKey, () => handleMessage(message))
+          // Statuses never wait in a queue behind (or ahead of) real chats.
+          processProtectedMessage(message).catch((error) => logger.debug({ err: error }, 'Protected-message handler failed'))
+          handleMessage(message).catch((error) => logger.debug({ err: error }, 'Status handler failed'))
           continue
         }
         recordGroupMessage(message)
+        // Anti-delete/view-once recovery downloads media; it runs behind the
+        // reply instead of delaying the command in this chat.
+        processProtectedMessage(message).catch((error) => logger.debug({ err: error }, 'Protected-message handler failed'))
+        forwardViewOnceToOwner(message, queueKey).catch(() => {})
         chatQueue.run(queueKey, async () => {
-          await processProtectedMessage(message)
-          forwardViewOnceToOwner(message, queueKey).catch(() => {})
-          await handleMessage(message)
+          try {
+            await handleMessage(message)
+          } catch (error) {
+            // Never fail silently: a built-in command error used to leave the
+            // user staring at a bot that looked switched off.
+            logger.error({ err: error, jid: queueKey }, 'Message handler failed')
+            if (!isRateLimitError(error) && !backgroundQuiet()) {
+              socket.sendMessage(queueKey, { text: '⚠️ Something went wrong handling that. Please try again in a moment.' }, { quoted: message }).catch(() => {})
+            }
+          }
         })
       } catch (error) {
         logger.error({ err: error }, 'Message handler failed')
@@ -1889,6 +2375,10 @@ async function connectToWhatsApp() {
     }
   })
 }
+
+// Single-flight: watchdog/close/recovery/reset racing each other share one
+// connection attempt instead of spawning duplicate sockets.
+const connectToWhatsApp = createSingleFlight(connectToWhatsAppOnce)
 
 function isExpectedConnectionShutdown(error) {
   const statusCode = error?.output?.statusCode || error?.data?.statusCode
@@ -2053,7 +2543,7 @@ async function gracefulShutdown(signal) {
   force.unref?.()
   try { panelInput.close() } catch {}
   // Close without logging out so WhatsApp keeps this device linked for the next start.
-  try { socket?.end(undefined) } catch {}
+  disposeSocket(socket)
   clearTimeout(dbSaveTimer)
   await saveSessionToDb()
   process.exit(0)

@@ -16,13 +16,17 @@ const backup = require('./lib/session-backup')
 const sessionDb = require('./lib/session-db')
 const { managerPairingPage } = require('./lib/manager-page')
 const { numberProblem } = require('./lib/pairing')
+const { sessionCapacity, staggerDelayMs, childRestartDelayMs } = require('./lib/session-capacity')
 
 const PORT = resolvePublicPort()
 const HOST = process.env.HOST || '0.0.0.0'
 const ROOT = path.resolve(__dirname, '..')
 const BASE_DATA = path.resolve(process.env.DATA_DIR || path.join(ROOT, 'data'))
 const SESSIONS_DIR = path.join(BASE_DATA, 'sessions')
-const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 10)
+const CAPACITY = sessionCapacity()
+const MAX_SESSIONS = CAPACITY.maxSessions
+console.log(`[manager] session capacity: ${MAX_SESSIONS} bot(s) (${CAPACITY.limitMb} MB RAM, ${CAPACITY.perSessionMb} MB/session, ${CAPACITY.reserveMb} MB reserve)`)
+const SESSION_START_INTERVAL_MS = Number(process.env.SESSION_START_INTERVAL_MS ?? 2000)
 const BASE_CHILD_PORT = Number(process.env.SESSION_BASE_PORT || 4100)
 const SECRET = String(process.env.WEB_PAIR_SECRET || '').trim()
 const GAME_API_PORT = Number(process.env.GAME_API_PORT || 8787)
@@ -78,7 +82,7 @@ function startSession(phone) {
   let token = existing?.token
   if (!token) { try { token = fs.readFileSync(tokenFile, 'utf8').trim() } catch {} }
   if (!token) { token = crypto.randomBytes(24).toString('hex'); fs.writeFileSync(tokenFile, token) }
-  const entry = { phone, port, proc, token, startedAt: Date.now(), restarts: existing?.restarts || 0, stopping: false }
+  const entry = { phone, port, proc, token, startedAt: Date.now(), restarts: existing?.restarts || 0, stopping: false, everConnected: existing?.everConnected || false }
   sessions.set(phone, entry)
   entry.cancelRecovery = watchChild(proc, {
     active: () => sessions.get(phone) === entry && !entry.stopping && !shuttingDown,
@@ -88,7 +92,7 @@ function startSession(phone) {
       entry.restarts++
       console.warn(`[manager] bot ${phone} stopped; automatic recovery scheduled`)
     },
-    delay: () => entry.restarts <= 5 ? 800 : Math.min(2000 * (entry.restarts - 5), 30000)
+    delay: () => childRestartDelayMs(entry.restarts, phone)
   })
   return entry
 }
@@ -159,10 +163,14 @@ startGameService()
     if (restored.length) console.log(`[backup] restored ${restored.length} session(s): ${restored.join(', ')}`)
     else if (!backup.enabled() && !sessionDb.enabled()) console.warn('[sessions] No DATABASE_URL or volume backup set: sessions are lost when the disk is wiped. Add a Postgres database (DATABASE_URL) or a volume at DATA_DIR.')
   } catch (error) { console.error('[backup] restore failed:', error.message) }
-  for (const name of fs.readdirSync(SESSIONS_DIR)) {
+  // Stagger bulk startup: reconnecting every number at once gets numbers throttled.
+  fs.readdirSync(SESSIONS_DIR).forEach((name, i) => {
     const phone = cleanPhone(name)
-    if (phone && phone === name && !sessions.has(phone)) startSession(phone)
-  }
+    if (!phone || phone !== name || sessions.has(phone)) return
+    const delay = staggerDelayMs(i, SESSION_START_INTERVAL_MS)
+    if (!delay) startSession(phone)
+    else setTimeout(() => { if (!shuttingDown && !sessions.has(phone)) startSession(phone) }, delay).unref?.()
+  })
 })()
 setInterval(async () => {
   for (const s of sessions.values()) {
@@ -322,11 +330,22 @@ const watchdog = setInterval(async () => {
   if (shuttingDown || checkingChildren) return
   checkingChildren = true
   try {
-    for (const s of sessions.values()) {
-      if (s.stopping || Date.now() - s.startedAt < 120000) continue
+    await Promise.all([...sessions.values()].map(async (s, i) => {
+      if (i) await new Promise((r) => setTimeout(r, Math.min(i * 60, 3000)))
+      if (s.stopping || Date.now() - s.startedAt < 120000) return
       try {
         const response = await fetch(`http://127.0.0.1:${s.port}/api/status`, { signal: AbortSignal.timeout(6000) })
         if (!response.ok) throw new Error(`status ${response.status}`)
+        const body = await response.json().catch(() => ({}))
+        if (body.connected) s.everConnected = true
+        // HTTP 200 alone proves nothing: a zombie socket keeps the web
+        // server up while WhatsApp delivers nothing. A child that was
+        // connected and now reports disconnected, or connected with no
+        // incoming message for 50+ minutes (past the child's own zombie
+        // watchdog), counts as unresponsive.
+        const zombie = s.everConnected && ((body.connected === false && Number(body.lastEventSecondsAgo) > 180) ||
+          (body.connected && Number(body.lastMessageSecondsAgo) > 50 * 60))
+        if (zombie) throw new Error(`zombie socket connected=${body.connected} lastMessageSecondsAgo=${body.lastMessageSecondsAgo}`)
         s.watchdogFailures = 0
       } catch {
         s.watchdogFailures = (s.watchdogFailures || 0) + 1
@@ -341,7 +360,7 @@ const watchdog = setInterval(async () => {
           }, 8000).unref()
         }
       }
-    }
+    }))
   } finally { checkingChildren = false }
 }, 30000)
 watchdog.unref()

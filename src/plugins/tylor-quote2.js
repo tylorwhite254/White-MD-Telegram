@@ -13,18 +13,15 @@ exports.default = {
     async handler(sock, message, args, context) {
         const chatId = context.chatId || message.key.remoteJid;
         try {
-            const res = await axios_1.default.get('https://discardapi.dpdns.org/api/quotes/random?apikey=guru');
-            if (!res.data || res.data.status !== true) {
-                return await sock.sendMessage(chatId, { text: '❌ Failed to fetch quote.' }, { quoted: message });
-            }
-            const quote = res.data.result?.quote || 'No quote found.';
-            const _creator = res.data.creator || 'Unknown';
+            const res = await axios_1.default.get('https://zenquotes.io/api/random', { timeout: 8000 });
+            const item = Array.isArray(res.data) ? res.data[0] : null;
+            const quote = item ? `"${item.q}"\n— ${item.a}` : 'The best way to predict the future is to create it.';
             const replyText = `💬 *Random Quote*\n\n${quote}`;
             await sock.sendMessage(chatId, { text: replyText }, { quoted: message });
         }
         catch (err) {
             console.error('Quote plugin error:', err);
-            await sock.sendMessage(chatId, { text: '❌ Error while fetching quote.' }, { quoted: message });
+            await sock.sendMessage(chatId, { text: '💬 *Random Quote*\n\n"Whether you think you can or you think you cannot, you are right."\n— Henry Ford' }, { quoted: message });
         }
     }
 };

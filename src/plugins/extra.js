@@ -59,7 +59,7 @@ async function fetchJson(endpoint, params) {
   for (const candidate of endpoints) {
     try {
       const query = new URLSearchParams({ apikey: candidate.key, ...params })
-      const response = await request(`${candidate.endpoint}?${query}`, {}, { label: candidate.label, resource: candidate.endpoint })
+      const response = await request(`${candidate.endpoint}?${query}`, {}, { label: candidate.label, resource: candidate.endpoint, timeoutMs: 8000, retries: 0 })
       if (!response.ok) throw new Error(`${candidate.label} returned HTTP ${response.status}`)
       const data = await response.json()
       if (!data?.success) throw new Error(`${candidate.label} returned success=false`)
@@ -185,6 +185,131 @@ function defaultPic(params) {
   if (CARD_THEME) params.theme = CARD_THEME
   params.author = CARD_AUTHOR
   return params
+}
+
+// Free fallbacks used when the KnightBot provider is down, so commands keep
+// working instead of replying with a provider error.
+async function getJson(url, options = {}) {
+  const response = await fetch(url, { headers: { 'user-agent': 'WhiteMD', accept: 'application/json' }, signal: AbortSignal.timeout(20000), ...options })
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
+  return response.json()
+}
+const pick = (list) => list[Math.floor(Math.random() * list.length)]
+
+async function fallbackExecute(command, args) {
+  const input = args[0]
+  const text = args.join(' ').trim()
+  if (['github', 'gh', 'tylorgithub'].includes(command)) {
+    const u = await getJson(`https://api.github.com/users/${encodeURIComponent(input.replace(/^@/, ''))}`)
+    return { username: u.login, name: u.name, bio: u.bio, company: u.company, location: u.location, followers: u.followers, following: u.following, publicRepos: u.public_repos, url: u.html_url, avatar: u.avatar_url }
+  }
+  if (command === 'bible') {
+    const ref = text || 'John 3:16'
+    const d = await getJson(`https://bible-api.com/${encodeURIComponent(ref)}`)
+    return { reference: d.reference, text: d.text?.trim(), translation: d.translation_name }
+  }
+  if (command === 'quran') {
+    const ayah = input || '2:255'
+    const d = await getJson(`https://api.alquran.cloud/v1/ayah/${encodeURIComponent(ayah)}/editions/quran-uthmani,en.asad`)
+    const [ar, en] = d.data
+    return { reference: ayah, surah: ar.surah.englishName, arabic: ar.text, translation: en.text }
+  }
+  if (command === 'define') {
+    const d = await getJson(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(text)}`)
+    const e = d[0]
+    return { word: e.word, phonetic: e.phonetic, meanings: e.meanings }
+  }
+  if (command === 'wiki') {
+    const d = await getJson(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(text.replace(/\s+/g, '_'))}`)
+    return { title: d.title, description: d.description, summary: d.extract, url: d.content_urls?.desktop?.page, thumbnail: d.thumbnail?.source }
+  }
+  if (command === 'weather') {
+    const d = await getJson(`https://wttr.in/${encodeURIComponent(text)}?format=j1`)
+    const c = d.current_condition[0]
+    return { city: d.nearest_area?.[0]?.areaName?.[0]?.value || text, condition: c.weatherDesc?.[0]?.value, temperature: c.temp_C, feelsLike: c.FeelsLikeC, humidity: c.humidity, windKmh: c.windspeedKmph, rainChance: d.weather?.[0]?.hourly?.[4]?.chanceofrain, localTime: c.localObsDateTime, timezone: d.nearest_area?.[0]?.country?.[0]?.value, units: {} }
+  }
+  if (command === 'currency') {
+    const [amount, from, to] = [Number(args[0]), args[1].toUpperCase(), args[2].toUpperCase()]
+    const d = await getJson(`https://open.er-api.com/v6/latest/${from}`)
+    const rates = {}
+    for (const code of to.split(',')) rates[code] = (amount * d.rates[code]).toFixed(2)
+    return { amount, from, rates, date: d.time_last_update_utc, source: 'open.er-api.com' }
+  }
+  if (command === 'country') {
+    const d = await getJson(`https://restcountries.com/v3.1/name/${encodeURIComponent(text)}`)
+    const c = d[0]
+    return { name: c.name.common, official: c.name.official, capital: c.capital, region: c.region, subregion: c.subregion, callingCode: c.idd?.root, areaKm2: c.area, languages: Object.values(c.languages || {}), currencies: Object.entries(c.currencies || {}).map(([code, v]) => ({ code, name: v.name })), flag: c.flag, flagImage: c.flags?.png }
+  }
+  if (command === 'time') {
+    const tz = text || 'Africa/Nairobi'
+    const datetime = new Intl.DateTimeFormat('en-GB', { timeZone: tz, dateStyle: 'full', timeStyle: 'medium' }).format(new Date())
+    return { timezone: tz, datetime, utcOffset: '' }
+  }
+  if (['calc', 'calculate', 'calculator'].includes(command)) {
+    if (!/^[0-9+\-*/(). %^]+$/.test(text)) throw new Error('Usage: .calc (5+5)*2^3')
+    const result = Function(`"use strict"; return (${text.replace(/\^/g, '**')})`)()
+    return { expression: text, result }
+  }
+  if (command === 'npm') {
+    const d = await getJson(`https://registry.npmjs.org/-/v1/search?text=${encodeURIComponent(text)}&size=8`)
+    return d.objects.map((o) => ({ name: o.package.name, version: o.package.version, description: o.package.description, npm: o.package.links?.npm }))
+  }
+  if (['shorturl', 'urlshortener'].includes(command)) {
+    const response = await fetch(`https://is.gd/create.php?format=simple&url=${encodeURIComponent(input)}`, { signal: AbortSignal.timeout(20000) })
+    const short = (await response.text()).trim()
+    if (!response.ok || !short.startsWith('http')) throw new Error('Shortener refused that URL')
+    return { url: input, short }
+  }
+  if (['qr', 'qrcode'].includes(command)) return { url: `https://api.qrserver.com/v1/create-qr-code/?size=512x512&data=${encodeURIComponent(text)}` }
+  if (command === 'truth') return { text: pick(['What is your biggest fear?', 'What is the most embarrassing thing you have done?', 'Who was your first crush?', 'What is a secret you have never told anyone?', 'What is your worst habit?']) }
+  if (command === 'riddle') return pick([{ riddle: 'I speak without a mouth and hear without ears. What am I?', answer: 'An echo' }, { riddle: 'What has keys but cannot open a lock?', answer: 'A piano' }, { riddle: 'What gets wetter the more it dries?', answer: 'A towel' }])
+  if (['trivia', 'quiz'].includes(command)) {
+    const d = await getJson('https://opentdb.com/api.php?amount=1&type=multiple')
+    const q = d.results[0]
+    const decode = (v) => v.replace(/&quot;/g, '"').replace(/&#039;/g, "'").replace(/&amp;/g, '&')
+    const options = [...q.incorrect_answers, q.correct_answer].sort(() => Math.random() - 0.5).map(decode)
+    return { question: decode(q.question), options, category: q.category, difficulty: q.difficulty, answer: decode(q.correct_answer) }
+  }
+  if (['translate', 'tr'].includes(command)) {
+    const to = args[0]; const body = args.slice(1).join(' ')
+    const d = await getJson(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(body)}&langpair=autodetect|${encodeURIComponent(to)}`)
+    return { text: body, translated: d.responseData.translatedText, to }
+  }
+  if (command === 'lyrics') {
+    const d = await getJson(`https://lrclib.net/api/search?q=${encodeURIComponent(text)}`)
+    if (!d.length) throw new Error('No lyrics found for that song')
+    return { text: `*${d[0].trackName} — ${d[0].artistName}*\n\n${(d[0].plainLyrics || 'Lyrics unavailable').slice(0, 3500)}` }
+  }
+  if (['ssweb', 'screenshot', 'ss'].includes(command)) return { url: `https://image.thum.io/get/width/1200/${input}` }
+  if (command === 'blur') return { url: `https://wsrv.nl/?url=${encodeURIComponent(input)}&blur=${encodeURIComponent(args[1] || '12')}` }
+  if (['welcome', 'goodbye', 'rankcard', 'quotecard', 'wanted', 'jail', 'ytcard', 'faketweet', 'fake', 'fakemsg', 'fakereply', 'tylorytcomment'].includes(command)) {
+    const label = text.replace(/\|/g, '·').slice(0, 120) || command
+    return { url: `https://placehold.co/1000x500/111827/39ff88/png?text=${encodeURIComponent(label)}` }
+  }
+  if (command === 'neko' || command === 'tyloranime') {
+    const d = await getJson('https://nekos.best/api/v2/neko')
+    return { url: d.results[0].url }
+  }
+  if (command === 'animequote') {
+    const d = await getJson('https://api.animechan.io/v1/quotes/random')
+    return { text: `"${d.data.content}"\n— ${d.data.character.name} (${d.data.anime.name})` }
+  }
+  if (command === 'gif') {
+    const map = { laugh: 'happy', cry: 'cry', hug: 'hug', kiss: 'peck', slap: 'slap', dance: 'dance', wave: 'wave', wink: 'wink', poke: 'poke', pat: 'pat', bite: 'bite', blush: 'blush', smile: 'smile', happy: 'happy', angry: 'angry', sleep: 'sleep', shrug: 'shrug', clap: 'clap', stare: 'stare', confused: 'confused', shocked: 'shocked', bored: 'bored', yawn: 'yawn', spin: 'spin', kick: 'kick', feed: 'feed', tickle: 'tickle', yeet: 'yeet', nom: 'nom', baka: 'baka', bonk: 'bonk', cuddle: 'cuddle', highfive: 'highfive', facepalm: 'facepalm', smug: 'smug', wag: 'wag', think: 'think', lurk: 'lurk', shoot: 'shoot', sip: 'sip', kabedon: 'kabedon', carry: 'carry', bleh: 'bleh', nya: 'nya', teehee: 'teehee', peck: 'peck' }
+    const type = map[(input || 'laugh').toLowerCase()] || 'happy'
+    const d = await getJson(`https://nekos.best/api/v2/${type}`)
+    return { url: d.results[0].url }
+  }
+  if (['instagram', 'ig', 'facebook', 'fb', 'twitter', 'x', 'pinterest', 'pin'].includes(command)) {
+    const items = await require('../lib/downloader').submit(input)
+    const item = items[0]
+    if (!item?.url) throw new Error('No downloadable media found at that link')
+    return { url: item.url }
+  }
+  if (command === 'tylortiktok') return { text: `🎵 TikTok profile: https://www.tiktok.com/@${input.replace(/^@/, '')}` }
+  if (command === 'igstalk' || command === 'instastalk') return { username: input.replace(/^@/, ''), profile: `https://www.instagram.com/${input.replace(/^@/, '')}/` }
+  if (command === 'upload') return { url: input }
+  throw new Error('No fallback for this command')
 }
 
 async function executeCommand(command, args) {
@@ -445,7 +570,13 @@ module.exports = {
         })
         return
       }
-      const result = await executeCommand(command, args)
+      let result
+      try {
+        result = await executeCommand(command, args)
+      } catch (error) {
+        if (/^usage:/i.test(error.message)) throw error
+        result = await fallbackExecute(command, args)
+      }
       if (command === 'github' || command === 'gh') {
         const profile = result || {}
         const lines = [

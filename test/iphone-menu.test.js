@@ -47,7 +47,14 @@ function menuContextForTest() {
     liveMenuStats: () => collectMenuStats(input), iphoneMenu, BOT_NAME: 'WhiteMD Beta', commandPrefix: '!',
     menuCategoryRows: () => [{ id: '!category:tools', title: 'Tools' }],
     menuHeaderImage: async () => photo, menuReplyChats: chats,
-    sendButtons: async (socket, jid, opts) => calls.push({ jid, opts }), socket: {}
+    logger: { warn() {}, info() {}, debug() {}, error() {} },
+    withTimeout: (promise) => promise,
+    resolveMenuChannel: async () => null, menuChannelUrl: () => 'https://whatsapp.com/channel/test',
+    menuProfileText: () => 'profile', tiny: (t) => t, menuTreeText: () => 'tree',
+    menuContext: () => ({}), categoryLabel: (c) => c,
+    menuMediaFor: async () => ({ image: photo }),
+    sendButtons: async (socket, jid, opts) => calls.push({ jid, opts }),
+    socket: { sendMessage: async (jid, content) => calls.push({ jid, opts: content }) }
   } }
 }
 test('actual iPhone sendMenu path sends a photo with category picker, Ping and Owner', async () => {
@@ -62,6 +69,14 @@ test('actual iPhone sendMenu path sends a photo with category picker, Ping and O
   assert.equal(calls[0].opts.buttons[1].id, '!owner')
   assert.ok(chats.has('test@s.whatsapp.net'))
 })
+test('iPhone menu falls back to the photo menu when buttons are rejected', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/index.js'), 'utf8')
+  const { calls, context } = menuContextForTest()
+  context.sendButtons = async () => { throw new Error('relay rejected') }
+  vm.runInNewContext(source.slice(source.indexOf('async function sendMenu('), source.indexOf('// Chats that recently got the menu')), context)
+  await context.sendMenu('test@s.whatsapp.net', 'Tester')
+  assert.ok(calls.some((c) => c.opts.caption && c.opts.caption.includes('tree')), 'photo menu with command tree still sent')
+})
 test('fresh or invalid settings default to iPhone; explicit saved styles remain intact', () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/index.js'), 'utf8')
   const { MENU_STYLE_NAMES } = require('../src/lib/menu-presentation')
@@ -71,16 +86,28 @@ test('fresh or invalid settings default to iPhone; explicit saved styles remain 
     assert.equal(context.getMenuStyle(), expected)
   }
 })
-test('four supplied photos rotate in order and custom images keep priority', async () => {
+test('linked menu photos rotate together with the bundled photos, custom keeps priority', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/index.js'), 'utf8')
   const settings = {}, config = require('../MENU'), photos = config.menuLocalMedia.map((f) => fs.readFileSync(path.join(__dirname, '../assets', f)))
   let custom = false
-  const context = { fs, path, __dirname: path.join(__dirname, '../src'), dataPath: () => custom ? path.join(__dirname, '../assets/menu-3.jpeg') : '/nonexistent-custom-menu', getMenuImageUrl: () => '', loadSettings: () => settings, saveSettings: (s) => Object.assign(settings, s) }
+  const context = { fs, path, __dirname: path.join(__dirname, '../src'), dataPath: () => custom ? path.join(__dirname, '../assets/menu-3.jpeg') : '/nonexistent-custom-menu', readMenuImage: (f) => fs.readFileSync(f), loadSettings: () => settings, saveSettings: (s) => Object.assign(settings, s) }
   vm.runInNewContext(source.slice(source.indexOf('async function menuMediaFor('), source.indexOf('// iPhone is appearance only')), context)
-  for (let i = 0; i < 5; i++) assert.deepEqual((await context.menuMediaFor(config)).image, photos[i % 4])
+  // The three owner-linked photos first, then the four bundled photos, wrapping.
+  assert.equal(config.menuMedia.length, 3)
+  for (const url of config.menuMedia) assert.equal((await context.menuMediaFor(config)).image.url, url)
+  for (let i = 0; i < 4; i++) assert.deepEqual((await context.menuMediaFor(config)).image, photos[i])
+  assert.equal((await context.menuMediaFor(config)).image.url, config.menuMedia[0])
   custom = true
   assert.deepEqual((await context.menuMediaFor(config)).image, photos[2])
-  assert.equal(settings.menuLocalIndex, 1)
+})
+
+test('startup notice sends White MD is now running to the deployer once per start', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/index.js'), 'utf8')
+  assert.ok(source.includes('White MD is now running'))
+  assert.ok(source.includes('sendStartupNotice().catch'))
+  assert.ok(source.includes('const recipient = deployerJid()'))
+  assert.ok(source.includes('startupNoticeSent'))
+  assert.ok(source.includes('const media = await menuMediaFor(loadMenu())'))
 })
 test('unsupported interactive controls retain photo and all actionable choices', async () => {
   const { sendButtons } = require('../src/lib/buttons')
@@ -116,18 +143,19 @@ test('saved iPhone choice is restored without changing saved private/public acce
 test('actual menustyle command lets the owner select iPhone and rejects non-owners', async () => {
   const source = fs.readFileSync(path.join(__dirname, '../src/index.js'), 'utf8')
   const block = source.slice(source.indexOf("    case 'menustyle': {"), source.indexOf("    case 'ping':", source.indexOf("    case 'menustyle': {")))
-  const { MENU_STYLE_NAMES } = require('../src/lib/menu-presentation')
+  const { MENU_STYLE_NAMES, menustyleDecision } = require('../src/lib/menu-presentation')
   for (const owner of [true, false]) {
     const styles = [], sent = [], views = []
-    const context = { resolveMenuStyle, MENU_STYLE_NAMES, isOwnerMessage: () => owner,
+    const context = { resolveMenuStyle, menustyleDecision, MENU_STYLE_NAMES, ownerOrSudo: owner, commandPrefix: '.', isOwnerMessage: () => owner,
       setMenuStyle: (s) => styles.push(s), requesterJid: () => 'owner', sendMenu: async (...a) => views.push(a),
-      sendMenuStyleChoice: async () => { throw new Error('unexpected picker') }, menuStyleChoicePending: {},
+      sendMenuStyleChoice: async () => { throw new Error('unexpected picker') }, menuStyleChoicePending: {}, withMenuLoader: async (_jid, _message, _command, send) => send(),
       socket: { sendMessage: async (jid, content) => sent.push(content) } }
     vm.runInNewContext(`async function run(message,jid,args) { switch('menustyle') {${block}} }`, context)
     await context.run({ key: { fromMe: owner } }, 'owner', ['iphone'])
     assert.deepEqual(styles, owner ? ['iphone'] : [])
     assert.equal(views.length, owner ? 1 : 0)
-    assert.equal(sent.length, owner ? 1 : 0)
+    assert.equal(sent.length, 1) // owner gets confirmation; non-owner gets an explanation, never silence
+    if (!owner) assert.match(sent[0].text, /Only the bot owner/)
   }
 })
 test('single and multi convenience launch commands pass through the supervisor', () => {

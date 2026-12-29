@@ -20,6 +20,28 @@ function random(items) {
   return items[Math.floor(Math.random() * items.length)]
 }
 
+async function pngToSticker(png) {
+  const fs = require('node:fs')
+  const os = require('node:os')
+  const path = require('node:path')
+  const { execFile } = require('node:child_process')
+  let ffmpeg = 'ffmpeg'
+  try { ffmpeg = require('ffmpeg-static') || ffmpeg } catch {}
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'whitemd-mix-'))
+  try {
+    const inFile = path.join(dir, 'mix.png')
+    const outFile = path.join(dir, 'mix.webp')
+    fs.writeFileSync(inFile, png)
+    await new Promise((resolve, reject) => {
+      execFile(ffmpeg, ['-y', '-i', inFile, '-vf', 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000', '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '85', outFile],
+        { timeout: 30000 }, (error) => (error ? reject(error) : resolve()))
+    })
+    return fs.readFileSync(outFile)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
 module.exports = {
   command: COMMANDS,
   description: 'fun and social responses',
@@ -47,7 +69,27 @@ module.exports = {
       return
     }
     if (command === 'emojimix') {
-      await socket.sendMessage(jid, { text: input ? `Emoji mix requested: ${input}\nUse two emojis, for example: .emojimix 😎 🔥` : 'Usage: .emojimix emoji1 emoji2' })
+      const { parseEmojis, findEmojiMix } = require('../lib/emojimix')
+      const [first, second] = parseEmojis(input)
+      if (!first || !second) {
+        await socket.sendMessage(jid, { text: 'Usage: .emojimix 😎 🔥\nSend two emojis and I will mix them into a sticker.' })
+        return
+      }
+      const url = await findEmojiMix(first, second)
+      if (!url) {
+        await socket.sendMessage(jid, { text: `😕 No Emoji Kitchen mix exists for ${first} + ${second}. Try another pair, e.g. .emojimix 😎 🔥` })
+        return
+      }
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(20000) })
+        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        const png = Buffer.from(await response.arrayBuffer())
+        const sticker = await pngToSticker(png).catch(() => null)
+        if (sticker) await socket.sendMessage(jid, { sticker })
+        else await socket.sendMessage(jid, { image: png, caption: `${first} + ${second}` })
+      } catch {
+        await socket.sendMessage(jid, { image: { url }, caption: `${first} + ${second}` })
+      }
       return
     }
     if (command === 'pokemon') {

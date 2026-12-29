@@ -266,7 +266,7 @@ Anti-link settings are saved per group in `group_settings.json`. WhiteMD Beta ig
 - `.github username` / `.gh username` — GitHub profile summary
 - `.vv` — reply to a view-once image, video, audio, or document to resend it as ordinary media; `.viewonce` and `.view-once` are aliases
 - `.autovv on|off` or `.autoviewonce on|off` — owner-only opt-in automatic forwarding of newly received view-once media to the configured `OWNER_NUMBER` inbox; OFF by default
-- `.antidelete on|off` — owner-only opt-in recovery of recently cached deleted messages/media to the configured `OWNER_NUMBER` inbox; OFF by default and limited to messages seen while the bot was online
+- `.antidelete on|off` — owner-only opt-in recovery of deleted messages/media to the deployer/owner inbox; OFF by default. While ON, messages are cached for 72 hours and media is downloaded proactively (bounded per session), so deletes hours later and edited messages are recovered; messages deleted before the bot saw them cannot be recovered
 - `.url` — send or reply to an image, video, audio, sticker, or document to upload it to Catbox and receive a public URL; `.geturl` and `.mediaurl` are aliases. The command enforces `MAX_MEDIA_BYTES` and does not save the media to disk.
 - `.davidcalc (10+5)*2` — verified official DavidCyril calculator endpoint; `.davidfact` and `.davidtruth` return verified random-fact and truth-question responses; `.aidetect <100+ words>` uses the verified AI-detector endpoint. These commands use the official `apis.davidcyril.name.ng` base and optionally send `DAVID_CYRIL_API_KEY` when configured.
 
@@ -452,7 +452,9 @@ All engines run inside plain Node (no Python, no GPU), so they work in a Pteroda
 - `POST /api/sessions/mine` `{ "tokens": ["..."] }` — list only sessions owned by those tokens
 - `DELETE /api/sessions/:phone` — unlink a number from any browser
 
-Env: `MAX_SESSIONS` (default 10), `WEB_PAIR_SECRET` (optional admin secret).
+Env: `MAX_SESSIONS` (default: derived from RAM — container limit when present, ~200 MB per session plus a 512 MB manager/OS reserve), `WEB_PAIR_SECRET` (optional admin secret).
+
+**How many sessions per server?** Each paired number is its own child process (~200 MB RSS measured). Rough guide: 1 GB RAM ≈ 2 sessions, 2 GB ≈ 7, 4 GB ≈ 17, 8 GB ≈ 38, 16 GB ≈ 79. Bulk restarts are staggered (`SESSION_START_INTERVAL_MS`, default 2000 ms) and idle-session watchdog reconnects are jittered per number, so sessions do not reconnect to WhatsApp in lockstep. Telegram mode also caps simultaneous pairings (`MAX_CONCURRENT_PAIRINGS`, default 3).
 Each session stores its data in `DATA_DIR/sessions/<phone>`. Docker mounts this at `/app/data`; the supplied Render Blueprint mounts its persistent disk at `/var/data` and sets `DATA_DIR=/var/data`, so sessions and custom functions survive restarts. The manager restores saved sessions, restarts crashed children after five seconds, and replaces a child after three failed local-status checks. Render must also remain running; free/ephemeral storage, account logout, WhatsApp bans, and host outages cannot be overcome by a restart loop.
 
 The uploaded game functions run in a supervised localhost service. The manager exposes only catalogue/download/progress routes; SteamCMD remains token-protected and internal. `GAMES_CATALOG_FILE` can add legal HTTPS downloads. The default SuperTuxKart 1.5 entries use real GitHub release files, and a 1,024-byte Range request was tested successfully through the manager.

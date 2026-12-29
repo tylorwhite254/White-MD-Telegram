@@ -43,7 +43,7 @@ test('local paired WhatsApp sessions start before the first Telegram request', a
   const blocking = new Promise((resolve) => { release = resolve })
   const task = vm.runInNewContext(code, {
     db, path, SESSIONS_DIR: '/fake/sessions',
-    hasCreds: () => true, startSession: (number) => { events.push('start:' + number); return {} },
+    hasCreds: () => true, startSessionStaggered: (number) => { events.push('start:' + number); return {} },
     tg: { call: () => { events.push('telegram'); return blocking } },
     console: { error() {} }
   })

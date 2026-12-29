@@ -65,10 +65,25 @@ function createThrottle(ms, { max = 2000, now = Date.now } = {}) {
 }
 
 /**
- * Group details looked up once and reused until they change or expire, with
- * simultaneous lookups for the same group sharing a single request.
+ * Rejects if `promise` has not settled within `ms`, so one hung WhatsApp lookup
+ * can never hold a chat (or the whole bot) hostage. The underlying request is
+ * left to finish in the background; callers decide what to do on timeout.
  */
-function createGroupCache({ ttlMs = 5 * 60000, max = 500, now = Date.now } = {}) {
+function withTimeout(promise, ms, label = 'Operation') {
+  let timer
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms); timer.unref?.() })
+  ])
+}
+
+/**
+ * Group details looked up once and reused until they change or expire, with
+ * simultaneous lookups for the same group sharing a single request. A lookup
+ * that hangs times out for the caller instead of blocking the chat forever;
+ * if it eventually answers, the result is still cached for next time.
+ */
+function createGroupCache({ ttlMs = 5 * 60000, max = 500, now = Date.now, timeoutMs = 4000 } = {}) {
   const cache = createTtlCache({ ttlMs, max, now })
   const pending = new Map()
   return {
@@ -80,12 +95,11 @@ function createGroupCache({ ttlMs = 5 * 60000, max = 500, now = Date.now } = {})
       if (hit) return hit
       if (pending.has(jid)) return pending.get(jid)
       const request = Promise.resolve().then(() => fetch(jid)).then((meta) => {
-        // Skip storing when the group changed while the lookup was in flight.
-        if (meta && pending.get(jid) === request) cache.set(jid, meta)
+        if (meta) cache.set(jid, meta)
         return meta
       }).finally(() => { if (pending.get(jid) === request) pending.delete(jid) })
       pending.set(jid, request)
-      return request
+      return timeoutMs > 0 ? withTimeout(request, timeoutMs, 'Group lookup') : request
     }
   }
 }
@@ -94,11 +108,17 @@ function createGroupCache({ ttlMs = 5 * 60000, max = 500, now = Date.now } = {})
  * Runs tasks for the same chat one after another and different chats side by side.
  * A task that is still running after `timeoutMs` no longer blocks its chat.
  */
-function createChatQueue({ timeoutMs = 90000, onTimeout = () => {}, onError = () => {} } = {}) {
+function createChatQueue({ timeoutMs = 90000, onTimeout = () => {}, onError = () => {}, maxPendingPerChat = 20, onDrop = () => {} } = {}) {
   const tails = new Map()
+  const pending = new Map()
   return {
     get size() { return tails.size },
     run(key, task) {
+      // A chat whose commands all hang must not grow an unbounded backlog:
+      // past the cap, new work is dropped instead of queued forever.
+      const count = pending.get(key) || 0
+      if (maxPendingPerChat > 0 && count >= maxPendingPerChat) { onDrop(key); return Promise.resolve() }
+      pending.set(key, count + 1)
       const previous = tails.get(key) || Promise.resolve()
       const next = previous.then(() => new Promise((resolve) => {
         const timer = setTimeout(() => { onTimeout(key); resolve() }, timeoutMs)
@@ -106,7 +126,11 @@ function createChatQueue({ timeoutMs = 90000, onTimeout = () => {}, onError = ()
         Promise.resolve().then(task).catch(onError).finally(() => { clearTimeout(timer); resolve() })
       }))
       tails.set(key, next)
-      next.then(() => { if (tails.get(key) === next) tails.delete(key) })
+      next.then(() => {
+        if (tails.get(key) === next) tails.delete(key)
+        const left = (pending.get(key) || 1) - 1
+        if (left <= 0) pending.delete(key); else pending.set(key, left)
+      })
       return next
     }
   }
@@ -123,4 +147,4 @@ function isDecryptFailure(message) {
   return !message?.message && Number(message?.messageStubType) === 2
 }
 
-module.exports = { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure }
+module.exports = { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure, withTimeout }

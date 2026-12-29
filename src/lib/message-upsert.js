@@ -21,10 +21,19 @@ function statusReadKey(message) {
   return { ...key, participant, fromMe: false }
 }
 
+// Statuses expire after 24 hours. History-sync can re-deliver old ones on
+// reconnect; viewing/reacting to those is pointless traffic.
+function isFreshStatus(message, now = Date.now()) {
+  const raw = Number(message?.messageTimestamp || 0)
+  if (!raw) return true
+  const at = raw > 1e12 ? raw : raw * 1000
+  return now - at < 24 * 60 * 60000 && at - now < 5 * 60000
+}
+
 function shouldProcessMessageUpsert(type, message) {
   return type === 'notify' ||
     type === 'append' ||
     isStatusMessage(message)
 }
 
-module.exports = { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey }
+module.exports = { isPersonalStatus, isStatusMessage, shouldProcessMessageUpsert, statusReadKey, isFreshStatus }

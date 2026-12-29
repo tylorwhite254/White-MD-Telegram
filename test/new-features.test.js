@@ -25,7 +25,7 @@ test('Pterodactyl egg starts supervised Telegram mode and preserves panel data',
   assert.deepEqual(egg.config.startup.includes('WHITE_MD_READY'), true)
   const variables = new Map(egg.variables.map((variable) => [variable.env_variable, variable.default_value]))
   assert.equal(variables.get('DATA_DIR'), '/home/container/data')
-  assert.equal(variables.get('MAX_SESSIONS'), '10')
+  assert.equal(variables.get('MAX_SESSIONS'), '') // empty = auto-size from RAM
   assert.equal(variables.get('USER_UPLOAD'), '1')
 })
 

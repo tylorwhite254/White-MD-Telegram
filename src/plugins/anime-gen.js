@@ -28,7 +28,8 @@ module.exports = {
     const apiKey = String(process.env.NEOXR_API_KEY || '').trim()
     if (!apiKey) {
       return socket.sendMessage(jid, {
-        text: 'Anime image generation is not configured. Set NEOXR_API_KEY in your hosting environment.'
+        image: { url: require('../lib/ai-providers').freeImageUrl(`${prompt}, anime style`) },
+        caption: `Anime artwork\nPrompt: ${prompt.slice(0, 800)}`
       }, { quoted: message })
     }
 

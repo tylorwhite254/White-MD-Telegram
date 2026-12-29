@@ -23,7 +23,12 @@ module.exports = {
     if (command === 'games' && !args.length) return sendButtons(socket, jid, {
       text: '*WHITE MD · LIVE GAMES*\n\n🎴 Blackjack — live green card table with bets, Hit, Stand and Double down.\n🔤 Hangman — guess letters to finish the word.\n✊ Rock Paper Scissors — choose your move.\n\nBlackjack uses virtual coins only, with no cash value.',
       buttons: [{ id: `${prefix}blackjack`, text: '🎴 Blackjack' }, { id: `${prefix}hangman start`, text: '🔤 Hangman' }, { id: `${prefix}rps`, text: '✊ Rock Paper Scissors' }],
-      list: { title: 'More games', rows: [{ id: `${prefix}games downloads`, title: 'Game downloads', description: 'Open the existing legal download catalogue' }] }
+      list: { title: 'See all options', sectionTitle: 'Live games', rows: [
+        { id: `${prefix}blackjack`, title: '🎴 Blackjack Live', description: 'Bet, deal, hit, stand, double down' },
+        { id: `${prefix}hangman start`, title: '🔤 Hangman', description: 'Guess letters to finish the word' },
+        { id: `${prefix}rps`, title: '✊ Rock Paper Scissors', description: 'Choose your move' },
+        { id: `${prefix}games downloads`, title: 'Game downloads', description: 'Open the existing legal download catalogue' }
+      ] }
     }, { quoted: message })
     try {
       if (command === 'games') {
@@ -67,6 +72,9 @@ module.exports = {
       const lines = [...output.matchAll(/data: (.*)/g)].map((match) => { try { return JSON.parse(match[1]).line } catch { return '' } }).filter(Boolean)
       return reply(`*SteamCMD ${appid} finished*\n${lines.slice(-18).join('\n').slice(-3500) || 'No output.'}`)
     } catch (error) {
+      if (command === 'games' || command === 'game') {
+        return reply(`*WHITE MD · LIVE GAMES*\n\n🎴 ${prefix}blackjack — live Blackjack table\n🔤 ${prefix}hangman start — Hangman\n✊ ${prefix}rps — Rock Paper Scissors\n\nThe game-download catalogue is offline right now; the live games above still work.`)
+      }
       return reply(`Game service error: ${error.message}\nThe bot is still running; try again after the game service restarts.`)
     }
   }

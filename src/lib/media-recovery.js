@@ -1,13 +1,14 @@
 'use strict'
 
-const { downloadContentFromMessage } = require('@whiskeysockets/baileys')
+// Baileys is required lazily so the pure detection helpers load without deps.
 
 const WRAPPERS = ['ephemeralMessage', 'viewOnceMessage', 'viewOnceMessageV2', 'viewOnceMessageV2Extension', 'documentWithCaptionMessage', 'editedMessage']
 const MEDIA = {
   imageMessage: 'image',
   videoMessage: 'video',
   audioMessage: 'audio',
-  documentMessage: 'document'
+  documentMessage: 'document',
+  stickerMessage: 'sticker'
 }
 
 function unwrapContent(message) {
@@ -38,11 +39,32 @@ function mediaType(message) {
   return findMedia(message)?.type || null
 }
 
-async function downloadMedia(found) {
-  const stream = await downloadContentFromMessage(found.media, MEDIA[found.type])
+async function downloadMedia(found, { message = null, socket = null, logger = null } = {}) {
+  const baileys = require('@whiskeysockets/baileys')
+  // Preferred: downloadMediaMessage can ask the sender's phone to re-upload
+  // media whose CDN link expired or was deleted; the raw stream cannot.
+  if (message && socket && typeof socket.updateMediaMessage === 'function' && typeof baileys.downloadMediaMessage === 'function') {
+    try {
+      const buffer = await baileys.downloadMediaMessage(message, 'buffer', {}, {
+        logger: logger || undefined,
+        reuploadRequest: socket.updateMediaMessage
+      })
+      if (buffer?.length) return buffer
+      throw new Error('Media downloaded empty')
+    } catch (error) {
+      try { return await streamDownload(found, baileys) } catch { throw error }
+    }
+  }
+  return streamDownload(found, baileys)
+}
+
+async function streamDownload(found, baileys) {
+  const stream = await baileys.downloadContentFromMessage(found.media, MEDIA[found.type])
   const chunks = []
   for await (const chunk of stream) chunks.push(chunk)
-  return Buffer.concat(chunks)
+  const buffer = Buffer.concat(chunks)
+  if (!buffer.length) throw new Error('Media downloaded empty')
+  return buffer
 }
 
 function buildPayload(found, buffer, caption = '') {
@@ -54,20 +76,21 @@ function buildPayload(found, buffer, caption = '') {
     payload.ptt = Boolean(found.media.ptt)
     payload.mimetype = found.media.mimetype || 'audio/ogg; codecs=opus'
   }
+  if (found.type === 'stickerMessage') payload.sticker = buffer
   if (found.type === 'documentMessage') {
     payload.document = buffer
     payload.fileName = found.media.fileName || 'white-md-file'
     payload.mimetype = found.media.mimetype || 'application/octet-stream'
   }
   const text = [caption, found.media.caption].filter(Boolean).join('\n\n')
-  if (text && found.type !== 'audioMessage') payload.caption = text
+  if (text && found.type !== 'audioMessage' && found.type !== 'stickerMessage') payload.caption = text
   return payload
 }
 
-async function recoverMedia(message, caption = '') {
+async function recoverMedia(message, caption = '', options = {}) {
   const found = findMedia(message?.message || message)
   if (!found) return null
-  const buffer = await downloadMedia(found)
+  const buffer = options.buffer?.length ? options.buffer : await downloadMedia(found, { message, socket: options.socket, logger: options.logger })
   return { found, payload: buildPayload(found, buffer, caption) }
 }
 

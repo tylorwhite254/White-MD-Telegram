@@ -31,7 +31,44 @@ exports.default = {
         await sock.sendMessage(chatId, { text: `🔍 Searching *${input}*...`, ...channelInfo }, { quoted: message });
         try {
             if (!OMDB_KEY) {
-                await sock.sendMessage(chatId, { text: 'Movie lookup is not configured. Set OMDB_API_KEY in the hosting environment first.', ...channelInfo }, { quoted: message });
+                // No-key fallback: iTunes movie search.
+                const itunes = await axios_1.default.get('https://itunes.apple.com/search', {
+                    timeout: 15000,
+                    params: { term: input, media: 'movie', limit: 3 }
+                });
+                const results = itunes.data?.results || [];
+                if (!results.length) {
+                    const headers = { 'User-Agent': 'WhiteMD/1.0 (WhatsApp bot)' };
+                    const search = await axios_1.default.get('https://en.wikipedia.org/w/api.php', {
+                        timeout: 15000,
+                        headers,
+                        params: { action: 'query', list: 'search', srsearch: `${input} film`, srlimit: 1, format: 'json' }
+                    }).catch(() => null);
+                    const title = search?.data?.query?.search?.[0]?.title || input;
+                    const wiki = await axios_1.default.get('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(title.replace(/\s+/g, '_')), {
+                        timeout: 15000,
+                        headers
+                    }).catch(() => null);
+                    if (wiki?.data?.extract) {
+                        await sock.sendMessage(chatId, { text: `🎬 *${wiki.data.title}*\n\n${wiki.data.extract}`, ...channelInfo }, { quoted: message });
+                        return;
+                    }
+                    await sock.sendMessage(chatId, { text: `❌ Movie not found: *${input}*`, ...channelInfo }, { quoted: message });
+                    return;
+                }
+                const m = results[0];
+                const others = results.slice(1).map((r) => `• ${r.trackName} (${String(r.releaseDate || '').slice(0, 4)})`).join('\n');
+                const text = `🎬 *${m.trackName}* (${String(m.releaseDate || '').slice(0, 4)})\n\n` +
+                    `🎭 *Genre:* ${m.primaryGenreName || 'Unknown'}\n` +
+                    `🎬 *Director:* ${m.artistName || 'Unknown'}\n` +
+                    (m.trackTimeMillis ? `⏱️ *Runtime:* ${Math.round(m.trackTimeMillis / 60000)} min\n` : '') +
+                    `\n📝 *Plot:*\n${m.longDescription || m.shortDescription || 'No description available.'}` +
+                    (others ? `\n\n*Also found:*\n${others}` : '');
+                if (m.artworkUrl100) {
+                    await sock.sendMessage(chatId, { image: { url: m.artworkUrl100.replace('100x100', '600x600') }, caption: text.slice(0, 1000), ...channelInfo }, { quoted: message });
+                } else {
+                    await sock.sendMessage(chatId, { text, ...channelInfo }, { quoted: message });
+                }
                 return;
             }
             // Try exact title first, then search

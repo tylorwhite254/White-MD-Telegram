@@ -84,7 +84,7 @@ function convertUnit(value, from, to) {
   const normalized = { km: ['distance', 1000], m: ['distance', 1], mi: ['distance', 1609.344], kg: ['mass', 1], g: ['mass', 0.001], lb: ['mass', 0.45359237], c: ['temperature', 'c'], f: ['temperature', 'f'] }
   const a = normalized[from.toLowerCase()]
   const b = normalized[to.toLowerCase()]
-  if (!a || !b || a[0] !== b[0]) throw new Error('Supported units: km, m, mi; kg, g, lb; c, f')
+  if (!a || !b || a[0] !== b[0]) throw new Error('Supported units: km, m, mi; kg, g, lb; c, f; or a currency pair like usd kes')
   if (a[0] === 'temperature') {
     const celsius = from.toLowerCase() === 'f' ? (value - 32) * 5 / 9 : value
     return to.toLowerCase() === 'f' ? celsius * 9 / 5 + 32 : celsius
@@ -127,7 +127,15 @@ module.exports = {
     } else if (['units', 'unit', 'convert', 'conv'].includes(command)) {
       const parts = requireText(args, `.${command} value from to`).split(/\s+/)
       if (parts.length !== 3 || !Number.isFinite(Number(parts[0]))) throw new Error(`Usage: .${command} 10 km mi`)
-      output = `${parts[0]} ${parts[1]} = ${convertUnit(Number(parts[0]), parts[1], parts[2])} ${parts[2]}`
+      try {
+        output = `${parts[0]} ${parts[1]} = ${convertUnit(Number(parts[0]), parts[1], parts[2])} ${parts[2]}`
+      } catch {
+        const from = parts[1].toUpperCase(); const to = parts[2].toUpperCase()
+        const res = await fetch(`https://open.er-api.com/v6/latest/${from}`, { signal: AbortSignal.timeout(15000) })
+        const data = await res.json().catch(() => null)
+        if (!data?.rates?.[to]) throw new Error('Supported units: km, m, mi; kg, g, lb; c, f; or a currency pair like usd kes')
+        output = `${parts[0]} ${from} = ${(Number(parts[0]) * data.rates[to]).toFixed(2)} ${to}`
+      }
     } else if (['dado', 'dados', 'dice'].includes(command)) {
       const sides = Math.max(2, Math.min(100, Number(args[0]) || 6))
       output = `You rolled: ${Math.floor(Math.random() * sides) + 1} (d${sides})`

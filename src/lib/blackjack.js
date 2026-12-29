@@ -40,6 +40,9 @@ function createTable() {
     deck: [],
     active: false,
     doubled: false,
+    wins: 0,
+    losses: 0,
+    pushes: 0,
     result: 'Choose a bet, then deal to start.'
   }
 }
@@ -62,6 +65,13 @@ function draw(table) {
 function finish(table, outcome, text) {
   table.active = false
   table.result = text
+  // Live-table score line shown under the cards (Wins · Losses · Pushes).
+  table.wins = table.wins || 0
+  table.losses = table.losses || 0
+  table.pushes = table.pushes || 0
+  if (outcome === 'win' || outcome === 'natural') table.wins += 1
+  else if (outcome === 'push') table.pushes += 1
+  else table.losses += 1
   if (outcome === 'win') table.balance += table.bet * 2
   if (outcome === 'natural') table.balance += table.bet * 2.5
   if (outcome === 'push') table.balance += table.bet
