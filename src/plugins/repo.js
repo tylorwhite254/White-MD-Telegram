@@ -2,6 +2,8 @@
 
 const { resolveRepo, formatRepo, fallbackText, getRepo } = require('../lib/repo-info')
 
+const DEFAULT_REPO_IMAGE = 'https://files.catbox.moe/juc2h4.jpeg'
+
 // .repo / .source — live White MD GitHub repository details.
 // (.github already exists as a GitHub user lookup, so it is not reused here.)
 module.exports = {
@@ -20,8 +22,10 @@ module.exports = {
     } catch (error) {
       text = fallbackText(target, error)
     }
-    if (avatar) {
-      const sent = await socket.sendMessage(jid, { image: { url: avatar }, caption: text }, { quoted: message })
+    const image = process.env.REPO_IMAGE_URL || DEFAULT_REPO_IMAGE
+    for (const url of [image, avatar]) {
+      if (!url) continue
+      const sent = await socket.sendMessage(jid, { image: { url }, caption: text }, { quoted: message })
         .catch(() => null)
       if (sent) return sent
     }
