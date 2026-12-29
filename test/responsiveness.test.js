@@ -87,6 +87,7 @@ test('hot paths do not block the reply on background work', () => {
   assert.ok(!source.includes('buildPingCard(latency, BOT_NAME, { animated: true })'))
   // A built-in command error answers the user instead of failing silently.
   assert.ok(source.includes('Something went wrong handling that'))
-  // Hung WhatsApp queries fail in 20s instead of a minute of silence.
-  assert.ok(source.includes('defaultQueryTimeoutMs: 20000'))
+  // Init queries get 60s so fetchProps does not 408 into a half-open socket;
+  // sends still time out separately at 30s.
+  assert.ok(source.includes('DEFAULT_QUERY_TIMEOUT_MS || 60000'))
 })

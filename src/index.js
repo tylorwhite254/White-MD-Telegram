@@ -12,6 +12,7 @@ const { enforceBadWords } = require('./lib/bad-words')
 const { resolvePublicPort, resolvePublicBase } = require('./lib/hosting')
 const { reconnectDelay, watchdogAction, conflictDelay, silentDeathAction, decryptFailureAction, sendFailureAction } = require('./lib/stability')
 const { sessionJitterMs } = require('./lib/session-capacity')
+const { isSupportedImageBuffer, fetchValidatedImage } = require('./lib/menu-image')
 const { MENU_STYLES, MENU_STYLE_NAMES, resolveMenuStyle, menustyleDecision, collectMenuStats, statsHeader, iphoneMenu, referenceListMenu } = require('./lib/menu-presentation')
 const { SPINNER, loadingText } = require('./lib/loading')
 const { createTtlCache, createMessageStore, createThrottle, createGroupCache, createChatQueue, isRateLimitError, isDecryptFailure, withTimeout } = require('./lib/reliability')
@@ -939,7 +940,7 @@ function installConversationLogging() {
       if (socket === ownerSocket && isReady && sessionLinked && !isRateLimitError(error) && !optionalTraffic) {
         consecutiveSendFailures += 1
         const action = sendFailureAction({
-          consecutiveFailures,
+          consecutiveFailures: consecutiveSendFailures,
           threshold: Number(process.env.SEND_FAILURE_RECONNECT_AFTER || 5),
           sinceLastForceMs: lastForcedReconnect ? Date.now() - lastForcedReconnect : Infinity
         })
@@ -1126,12 +1127,32 @@ async function sendStartupNotice() {
   ].join('\n')
   try {
     const media = await menuMediaFor(loadMenu())
-    if (media.video) await socket.sendMessage(recipient, { video: media.video, caption })
-    else if (media.image) await socket.sendMessage(recipient, { image: media.image, caption })
-    else await socket.sendMessage(recipient, { text: caption })
+    if (media.video) {
+      await socket.sendMessage(recipient, { video: media.video, caption })
+    } else if (media.image) {
+      // Validate remote/buffer images first: Baileys/Sharp reject unsupported
+      // formats, which used to kill the whole startup notice.
+      let image = null
+      if (Buffer.isBuffer(media.image) && isSupportedImageBuffer(media.image)) image = media.image
+      else if (media.image?.url) image = await fetchValidatedImage(media.image.url).catch(() => null)
+      if (!image) {
+        const local = path.join(__dirname, '..', 'assets', 'menu-fallback.jpeg')
+        if (fs.existsSync(local)) image = readMenuImage(local)
+      }
+      if (image && isSupportedImageBuffer(image)) await socket.sendMessage(recipient, { image, caption })
+      else await socket.sendMessage(recipient, { text: caption })
+    } else {
+      await socket.sendMessage(recipient, { text: caption })
+    }
   } catch (error) {
-    startupNoticeSent = false
-    throw error
+    // Any media failure still delivers the notice as text.
+    logger.warn({ err: error }, 'Startup notice media failed; sending text notice')
+    try {
+      await socket.sendMessage(recipient, { text: caption })
+    } catch (textError) {
+      startupNoticeSent = false
+      throw textError
+    }
   }
 }
 
@@ -1301,14 +1322,14 @@ function menuContext() {
 async function menuHeaderImage(menuConfig) {
   // The bot's own picture in assets/menu-local.jpeg is used first: no internet lookup needed.
   const customMenu = dataPath('menu-custom.jpeg')
-  if (fs.existsSync(customMenu)) return readMenuImage(customMenu)
+  if (fs.existsSync(customMenu)) {
+    const custom = readMenuImage(customMenu)
+    if (isSupportedImageBuffer(custom)) return custom
+  }
   try {
     const media = await menuMediaFor(menuConfig)
-    if (Buffer.isBuffer(media.image)) return media.image
-    if (media.image?.url) {
-      const response = await fetch(media.image.url, { signal: AbortSignal.timeout(4000) })
-      if (response.ok) return Buffer.from(await response.arrayBuffer())
-    }
+    if (Buffer.isBuffer(media.image) && isSupportedImageBuffer(media.image)) return media.image
+    if (media.image?.url) return await fetchValidatedImage(media.image.url)
   } catch (error) {
     logger.debug({ err: error }, 'Menu picture link failed; using the built-in picture')
   }
@@ -2106,12 +2127,14 @@ async function connectToWhatsAppOnce() {
     printQRInTerminal: false,
     markOnlineOnConnect: false,
     syncFullHistory: false,
-    connectTimeoutMs: 30000,
-    keepAliveIntervalMs: 20000,
-    // A hung query (group lookup, presence, send) fails in 20s instead of
-    // sitting silent for a minute while the bot looks switched off.
-    defaultQueryTimeoutMs: 20000,
+    connectTimeoutMs: Number(process.env.CONNECT_TIMEOUT_MS || 60000),
+    keepAliveIntervalMs: Number(process.env.KEEP_ALIVE_INTERVAL_MS || 20000),
+    // Baileys init queries (fetchProps etc.) can take >20s on slow panels;
+    // timing them out at 408 leaves a half-initialised socket that looks
+    // online but may not receive. Give queries room, env-tunable.
+    defaultQueryTimeoutMs: Number(process.env.DEFAULT_QUERY_TIMEOUT_MS || 60000),
     retryRequestDelayMs: 250,
+    maxMsgRetryCount: 5,
     generateHighQualityLinkPreview: false
   })
   if (generation !== connectGeneration) { disposeSocket(currentSocket); return }
@@ -2224,6 +2247,24 @@ async function connectToWhatsAppOnce() {
         if (!isReady || backgroundQuiet()) return
         socket.sendPresenceUpdate('available').catch(() => {})
       }, PRESENCE_INTERVAL_MS)
+      // Early half-open check: if init queries timed out (408 fetchProps),
+      // the socket can report open yet never deliver. Probe once shortly
+      // after open when no real message has arrived; failure forces a fresh
+      // connection within a minute instead of waiting for silence windows.
+      const openedSocket = currentSocket
+      const openedAt = lastOpenAt
+      setTimeout(() => {
+        if (socket !== openedSocket || !isReady || lastMessageAt > openedAt) return
+        Promise.race([
+          Promise.resolve().then(() => openedSocket.query({ tag: 'iq', attrs: { to: 's.whatsapp.net', type: 'get', xmlns: 'w:p' }, content: [{ tag: 'ping' }] })),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('early probe timeout')), 10000))
+        ]).then(() => { if (socket === openedSocket) { probeFailures = 0; lastProbeOkAt = Date.now() } })
+          .catch((error) => {
+            if (socket !== openedSocket) return
+            logger.warn({ err: error }, 'Early post-connect probe failed; forcing fresh connection')
+            forceFreshConnection('Socket opened but did not answer the early health probe (half-initialised connection)')
+          })
+      }, Number(process.env.EARLY_PROBE_AFTER_MS || 45000)).unref?.()
       runConnectionAutomation().catch((error) => logger.warn({ err: error }, 'Connection automation failed'))
       sendStartupNotice().catch((error) => logger.warn({ err: error }, 'Startup notice failed'))
       try {
